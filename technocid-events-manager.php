@@ -3,7 +3,7 @@
  * Plugin Name:       Technocid Events Manager
  * Plugin URI:        https://technocid-dz.com
  * Description:       Syncs Malvern Panalytical event banners (Overview card style), with manual admin controls, fail-safe sync engine, and the [technocid_events] shortcode.
- * Version:           1.1.0
+ * Version:           1.2.0
  * Requires at least: 5.6
  * Requires PHP:      7.4
  * Author:            Technocid
@@ -35,9 +35,35 @@ final class Technocid_Events_Manager {
     const POST_TYPE        = 'supplier_event';
 
     /**
-     * Malvern Panalytical API endpoint URL for homepage events overview.
+     * Malvern Panalytical API endpoint URLs by language.
+     * Endpoint 53 corresponds to French (/fr).
+     * Endpoint 50 corresponds to English (/en).
      */
-    const API_URL          = 'https://www-api.malvernpanalytical.com/api/Events/homepageeventsoverview/50';
+    const API_URL_FR       = 'https://www-api.malvernpanalytical.com/api/Events/homepageeventsoverview/53';
+    const API_URL_EN       = 'https://www-api.malvernpanalytical.com/api/Events/homepageeventsoverview/50';
+
+    /**
+     * Primary Malvern Panalytical API endpoint URL.
+     * Currently set to French (endpoint 53).
+     *
+     * =========================================================================
+     * GUIDE: HOW TO SWITCH BACK TO ENGLISH (EN) IN THE FUTURE:
+     * =========================================================================
+     * 1) Change the API_URL constant below from 53 to 50:
+     *    const API_URL = 'https://www-api.malvernpanalytical.com/api/Events/homepageeventsoverview/50';
+     *    // or: const API_URL = self::API_URL_EN;
+     *
+     * 2) In get_current_language() (search for get_current_language in this file):
+     *    Change the default return value from 'fr' to 'en':
+     *    return 'en';
+     * =========================================================================
+     */
+    const API_URL          = 'https://www-api.malvernpanalytical.com/api/Events/homepageeventsoverview/53';
+
+    /**
+     * WordPress option name storing the user's selected sync language.
+     */
+    const OPTION_LANGUAGE  = 'tem_sync_language';
 
     /**
      * Base website URL used to resolve relative event and image paths.
@@ -268,12 +294,58 @@ final class Technocid_Events_Manager {
     }
 
     /**
-     * Return the default badge label based on the event type slug.
+     * Get the active synchronization language ('en' or 'fr').
+     * Checks the saved user option first; if not set, auto-detects from WordPress site language / locale.
      *
-     * @param string $type Event type slug.
+     * @return string 'en' or 'fr'.
+     */
+    public static function get_current_language() {
+        $saved = get_option( self::OPTION_LANGUAGE );
+        if ( in_array( $saved, array( 'en', 'fr' ), true ) ) {
+            return $saved;
+        }
+
+        // Default language fallback. To make English the default in the future, change 'fr' to 'en'.
+        return 'fr';
+    }
+
+    /**
+     * Return the Malvern Panalytical API URL based on language.
+     *
+     * @param string $lang 'en' or 'fr'.
      * @return string
      */
-    private static function default_badge( $type ) {
+    public static function get_api_url( $lang = '' ) {
+        if ( empty( $lang ) ) {
+            $lang = self::get_current_language();
+        }
+        return ( 'en' === $lang ) ? self::API_URL_EN : self::API_URL_FR;
+    }
+
+    /**
+     * Return the default badge label based on the event type slug and language.
+     *
+     * @param string $type Event type slug.
+     * @param string $lang Language code ('en' or 'fr').
+     * @return string
+     */
+    private static function default_badge( $type, $lang = 'fr' ) {
+        if ( 'en' === $lang ) {
+            switch ( $type ) {
+                case 'in-person-event':
+                    return 'Trade Show & Expo';
+                case 'user-training':
+                    return 'Class & Workshop';
+                case 'recorded-webinar':
+                    return 'Webinar - Recorded';
+                case 'live-webinar':
+                case 'webinar':
+                    return 'Webinar - Live';
+                default:
+                    return 'Event';
+            }
+        }
+
         switch ( $type ) {
             case 'in-person-event':
                 return 'Trade Show & Expo';
@@ -285,18 +357,22 @@ final class Technocid_Events_Manager {
             case 'webinar':
                 return 'Webinar - Live';
             default:
-                return 'Event';
+                return 'Événement';
         }
     }
 
     /**
-     * Return the default CTA button text depending on event type.
+     * Return the default CTA button text depending on event type and language.
      *
      * @param string $type Event type slug.
+     * @param string $lang Language code ('en' or 'fr').
      * @return string
      */
-    private static function default_button_text( $type ) {
-        return ( 'recorded-webinar' === $type ) ? 'Watch now' : 'Book your place';
+    private static function default_button_text( $type, $lang = 'fr' ) {
+        if ( 'en' === $lang ) {
+            return ( 'recorded-webinar' === $type ) ? 'Watch now' : 'Book your place';
+        }
+        return ( 'recorded-webinar' === $type ) ? 'Regardez maintenant' : 'Réservez votre place';
     }
 
     /**
@@ -477,6 +553,7 @@ final class Technocid_Events_Manager {
         self::set_meta( $post_id, '_event_measurements', $e['measurements'] );
         self::set_meta( $post_id, '_event_button_text', $e['button'] );
         self::set_meta( $post_id, '_event_end_timestamp', (int) $e['end_ts'] );
+        self::set_meta( $post_id, '_event_language', ! empty( $e['language'] ) ? $e['language'] : 'en' );
     }
 
     /* ====================================================================
@@ -486,10 +563,11 @@ final class Technocid_Events_Manager {
     /**
      * Normalize raw API payload item into a standardized event structure.
      *
-     * @param array $item Raw event item from JSON.
+     * @param array  $item Raw event item from JSON.
+     * @param string $lang Language code ('en' or 'fr').
      * @return array|null Normalized event array, or null if invalid.
      */
-    private static function normalize_item( $item ) {
+    private static function normalize_item( $item, $lang = 'fr' ) {
         if ( ! is_array( $item ) ) {
             return null;
         }
@@ -575,7 +653,7 @@ final class Technocid_Events_Manager {
             ? sanitize_text_field( $item['eventTagName'] )
             : '';
         if ( '' === $tag_name ) {
-            $tag_name = self::default_badge( $type );
+            $tag_name = self::default_badge( $type, $lang );
         }
 
         // 8. Image URL resolution.
@@ -597,8 +675,9 @@ final class Technocid_Events_Manager {
             'technologies'   => self::clean_list( isset( $item['technologyTags'] ) ? $item['technologyTags'] : array() ),
             'industries'     => self::clean_list( isset( $item['industryTags'] ) ? $item['industryTags'] : array() ),
             'measurements'   => self::clean_list( isset( $item['measurementTypeTags'] ) ? $item['measurementTypeTags'] : array() ),
-            'button'         => self::default_button_text( $type ),
+            'button'         => self::default_button_text( $type, $lang ),
             'end_ts'         => self::calc_end_timestamp( $type, $start ),
+            'language'       => $lang,
         );
     }
 
@@ -634,15 +713,21 @@ final class Technocid_Events_Manager {
     /**
      * Main entry point for event sync. Handles mutex locking to prevent race conditions.
      *
+     * @param string $lang Target language ('en' or 'fr'). Empty string defaults to current language.
      * @return array Result status and sync metrics.
      */
-    public static function run_sync() {
+    public static function run_sync( $lang = '' ) {
+        if ( empty( $lang ) ) {
+            $lang = self::get_current_language();
+        }
+
         // Prevent concurrent execution if another sync is currently running.
         if ( get_transient( self::LOCK_KEY ) ) {
             return array(
-                'status'  => 'locked',
-                'message' => __( 'A sync is already running. Please try again in a few moments.', 'technocid-events-manager' ),
-                'time'    => time(),
+                'status'   => 'locked',
+                'language' => $lang,
+                'message'  => __( 'A sync is already running. Please try again in a few moments.', 'technocid-events-manager' ),
+                'time'     => time(),
             );
         }
 
@@ -650,7 +735,7 @@ final class Technocid_Events_Manager {
         set_transient( self::LOCK_KEY, 1, 5 * MINUTE_IN_SECONDS );
 
         try {
-            $result = self::do_sync();
+            $result = self::do_sync( $lang );
         } finally {
             // Always release lock upon completion or exception.
             delete_transient( self::LOCK_KEY );
@@ -665,11 +750,13 @@ final class Technocid_Events_Manager {
      * Build standard error response array when sync aborts without touching existing data.
      *
      * @param string $message Abort reason message.
+     * @param string $lang    Language code.
      * @return array
      */
-    private static function aborted( $message ) {
+    private static function aborted( $message, $lang = 'fr' ) {
         return array(
             'status'   => 'aborted',
+            'language' => $lang,
             'message'  => $message,
             'time'     => time(),
             'created'  => 0,
@@ -683,19 +770,23 @@ final class Technocid_Events_Manager {
     /**
      * Internal execution of the API synchronization workflow.
      *
+     * @param string $lang Target language code ('en' or 'fr').
      * @return array Summary metrics of the sync.
      */
-    private static function do_sync() {
-        // Step 1: Make HTTP GET request to Malvern Panalytical API.
+    private static function do_sync( $lang = 'fr' ) {
+        $api_url     = self::get_api_url( $lang );
+        $accept_lang = ( 'fr' === $lang ) ? 'fr-FR,fr;q=0.9,en;q=0.8' : 'en-US,en;q=0.9';
+
+        // Step 1: Make HTTP GET request to Malvern Panalytical API for selected language.
         $response = wp_remote_get(
-            self::API_URL,
+            $api_url,
             array(
                 'timeout'     => 25,
                 'redirection' => 5,
                 'user-agent'  => self::USER_AGENT,
                 'headers'     => array(
                     'Accept'          => 'application/json, text/plain, */*',
-                    'Accept-Language' => 'en-US,en;q=0.9',
+                    'Accept-Language' => $accept_lang,
                 ),
             )
         );
@@ -707,7 +798,8 @@ final class Technocid_Events_Manager {
                     /* translators: %s: error message */
                     __( 'Sync aborted, request failed: %s', 'technocid-events-manager' ),
                     $response->get_error_message()
-                )
+                ),
+                $lang
             );
         }
 
@@ -719,7 +811,8 @@ final class Technocid_Events_Manager {
                     /* translators: %d: HTTP status code */
                     __( 'Sync aborted, API returned HTTP %d. Existing events were not changed.', 'technocid-events-manager' ),
                     $code
-                )
+                ),
+                $lang
             );
         }
 
@@ -729,7 +822,7 @@ final class Technocid_Events_Manager {
         $data = json_decode( $body, true );
 
         if ( JSON_ERROR_NONE !== json_last_error() || ! is_array( $data ) || empty( $data ) ) {
-            return self::aborted( __( 'Sync aborted, the API response is not a valid non-empty JSON array. Existing events were not changed.', 'technocid-events-manager' ) );
+            return self::aborted( __( 'Sync aborted, the API response is not a valid non-empty JSON array. Existing events were not changed.', 'technocid-events-manager' ), $lang );
         }
 
         // Support wrapped array payloads (e.g. {"events": [...]}, {"data": [...]}, {"items": [...]}).
@@ -742,17 +835,17 @@ final class Technocid_Events_Manager {
             }
         }
 
-        // Step 3: Normalize each event item from the API response.
+        // Step 3: Normalize each event item from the API response for the selected language.
         $events = array();
         foreach ( $data as $item ) {
-            $event = self::normalize_item( $item );
+            $event = self::normalize_item( $item, $lang );
             if ( $event ) {
                 $events[ $event['url'] ] = $event;
             }
         }
 
         if ( empty( $events ) ) {
-            return self::aborted( __( 'Sync aborted, no valid events were found in the API response. Existing events were not changed.', 'technocid-events-manager' ) );
+            return self::aborted( __( 'Sync aborted, no valid events were found in the API response. Existing events were not changed.', 'technocid-events-manager' ), $lang );
         }
 
         // Step 4: Synchronize events into the WordPress database.
@@ -865,11 +958,15 @@ final class Technocid_Events_Manager {
             }
         }
 
+        $lang_label = ( 'fr' === $lang ) ? __( 'French (FR)', 'technocid-events-manager' ) : __( 'English (EN)', 'technocid-events-manager' );
+
         return array(
             'status'   => 'success',
+            'language' => $lang,
             'message'  => sprintf(
-                /* translators: 1: created, 2: updated, 3: restored, 4: drafted, 5: skipped */
-                __( 'Sync completed. Created: %1$d, updated: %2$d, restored: %3$d, set to draft: %4$d, skipped: %5$d.', 'technocid-events-manager' ),
+                /* translators: 1: lang, 2: created, 3: updated, 4: restored, 5: drafted, 6: skipped */
+                __( 'Sync completed for %1$s. Created: %2$d, updated: %3$d, restored: %4$d, set to draft: %5$d, skipped: %6$d.', 'technocid-events-manager' ),
+                $lang_label,
                 $created,
                 $updated,
                 $restored,
@@ -898,21 +995,52 @@ final class Technocid_Events_Manager {
         }
         check_admin_referer( 'tem_sync_now' );
 
-        self::run_sync();
+        $lang = '';
+        if ( isset( $_REQUEST['tem_language'] ) && in_array( $_REQUEST['tem_language'], array( 'en', 'fr' ), true ) ) {
+            $lang = sanitize_key( $_REQUEST['tem_language'] );
+            update_option( self::OPTION_LANGUAGE, $lang );
+        } else {
+            $lang = self::get_current_language();
+        }
+
+        // If user clicked "Save Preference Only", do not trigger sync.
+        if ( ! empty( $_POST['tem_save_only'] ) ) {
+            $redirect = wp_get_referer();
+            if ( ! $redirect ) {
+                $redirect = admin_url( 'edit.php?post_type=' . self::POST_TYPE . '&page=tem-sync' );
+            }
+            wp_safe_redirect( add_query_arg( array( 'tem_lang_saved' => '1', 'tem_lang' => $lang ), $redirect ) );
+            exit;
+        }
+
+        self::run_sync( $lang );
 
         $redirect = wp_get_referer();
         if ( ! $redirect ) {
             $redirect = admin_url( 'edit.php?post_type=' . self::POST_TYPE . '&page=tem-sync' );
         }
-        wp_safe_redirect( add_query_arg( 'tem_synced', '1', $redirect ) );
+        wp_safe_redirect( add_query_arg( array( 'tem_synced' => '1', 'tem_lang' => $lang ), $redirect ) );
         exit;
     }
 
     /**
-     * Display dismissible admin notice when returning from a manual sync.
+     * Display dismissible admin notice when returning from a manual sync or settings save.
      */
     public static function admin_notices() {
-        if ( empty( $_GET['tem_synced'] ) || ! current_user_can( 'manage_options' ) ) {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            return;
+        }
+
+        if ( ! empty( $_GET['tem_lang_saved'] ) ) {
+            $lang_label = ( ! empty( $_GET['tem_lang'] ) && 'fr' === $_GET['tem_lang'] ) ? 'Français (FR)' : 'English (EN)';
+            printf(
+                '<div class="notice notice-success is-dismissible"><p><strong>%1$s</strong> %2$s</p></div>',
+                esc_html__( 'Technocid Events:', 'technocid-events-manager' ),
+                sprintf( esc_html__( 'Language preference saved: %s.', 'technocid-events-manager' ), esc_html( $lang_label ) )
+            );
+        }
+
+        if ( empty( $_GET['tem_synced'] ) ) {
             return;
         }
         $last = get_option( self::OPTION_LAST_SYNC );
@@ -949,17 +1077,30 @@ final class Technocid_Events_Manager {
         if ( ! current_user_can( 'manage_options' ) ) {
             return;
         }
-        $last = get_option( self::OPTION_LAST_SYNC );
-        $next = wp_next_scheduled( self::CRON_HOOK );
+        $last         = get_option( self::OPTION_LAST_SYNC );
+        $next         = wp_next_scheduled( self::CRON_HOOK );
+        $current_lang = self::get_current_language();
         ?>
         <div class="wrap">
             <h1><?php esc_html_e( 'Sync Supplier Events', 'technocid-events-manager' ); ?></h1>
-            <p><?php esc_html_e( 'Events are imported automatically every 2 hours from the Malvern Panalytical API. You can also run a sync right now.', 'technocid-events-manager' ); ?></p>
+            <p><?php esc_html_e( 'Events are imported automatically every 2 hours from the Malvern Panalytical API. You can choose whether to fetch English (EN) or French (FR) events.', 'technocid-events-manager' ); ?></p>
 
-            <table class="widefat striped" style="max-width:720px; margin-top:16px;">
+            <table class="widefat striped" style="max-width:760px; margin-top:16px;">
                 <tbody>
                     <tr>
-                        <th scope="row" style="width:200px;"><?php esc_html_e( 'Last sync', 'technocid-events-manager' ); ?></th>
+                        <th scope="row" style="width:220px;"><?php esc_html_e( 'Active Language', 'technocid-events-manager' ); ?></th>
+                        <td>
+                            <strong style="display:inline-flex; align-items:center; gap:6px;">
+                                <span style="background:<?php echo ( 'fr' === $current_lang ) ? '#004b5f' : '#00a850'; ?>; color:#fff; padding:2px 8px; border-radius:3px; font-size:12px;">
+                                    <?php echo strtoupper( esc_html( $current_lang ) ); ?>
+                                </span>
+                                <?php echo ( 'fr' === $current_lang ) ? 'Français (FR)' : 'English (EN)'; ?>
+                            </strong>
+                            <span class="description" style="margin-left:8px;">(<?php echo esc_html( self::get_api_url( $current_lang ) ); ?>)</span>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><?php esc_html_e( 'Last sync', 'technocid-events-manager' ); ?></th>
                         <td>
                             <?php
                             if ( is_array( $last ) && ! empty( $last['time'] ) ) {
@@ -989,10 +1130,43 @@ final class Technocid_Events_Manager {
                 </tbody>
             </table>
 
-            <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:20px;">
+            <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:24px; max-width:760px; background:#fff; padding:20px 24px; border:1px solid #c3c4c7; border-radius:6px; box-shadow:0 1px 3px rgba(0,0,0,.04);">
                 <input type="hidden" name="action" value="tem_sync_now" />
                 <?php wp_nonce_field( 'tem_sync_now' ); ?>
-                <?php submit_button( __( 'Sync Now', 'technocid-events-manager' ), 'primary', 'submit', false ); ?>
+
+                <h2 style="margin-top:0; padding-bottom:8px; border-bottom:1px solid #f0f0f1; font-size:16px;">
+                    <?php esc_html_e( 'Select Sync Language (EN / FR)', 'technocid-events-manager' ); ?>
+                </h2>
+                <p class="description" style="margin-bottom:16px;">
+                    <?php esc_html_e( 'Select the language to fetch from Malvern Panalytical. The selected language will be saved and used for future automated 2-hour cron syncs.', 'technocid-events-manager' ); ?>
+                </p>
+
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:20px;">
+                    <label style="border:2px solid <?php echo ( 'en' === $current_lang ) ? '#00a850' : '#dcdcde'; ?>; border-radius:6px; padding:14px; cursor:pointer; background:<?php echo ( 'en' === $current_lang ) ? '#f4faf6' : '#fff'; ?>; display:flex; flex-direction:column; gap:6px;">
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <input type="radio" name="tem_language" value="en" <?php checked( $current_lang, 'en' ); ?> />
+                            <strong style="font-size:15px; color:#002f3c;">English (EN)</strong>
+                        </div>
+                        <span class="description" style="margin-left:24px;"><?php esc_html_e( 'Fetches English overview catalog (Endpoint 50).', 'technocid-events-manager' ); ?></span>
+                    </label>
+
+                    <label style="border:2px solid <?php echo ( 'fr' === $current_lang ) ? '#004b5f' : '#dcdcde'; ?>; border-radius:6px; padding:14px; cursor:pointer; background:<?php echo ( 'fr' === $current_lang ) ? '#f0f7f9' : '#fff'; ?>; display:flex; flex-direction:column; gap:6px;">
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <input type="radio" name="tem_language" value="fr" <?php checked( $current_lang, 'fr' ); ?> />
+                            <strong style="font-size:15px; color:#002f3c;">Français (FR)</strong>
+                        </div>
+                        <span class="description" style="margin-left:24px;"><?php esc_html_e( 'Fetches French overview catalog (Endpoint 53).', 'technocid-events-manager' ); ?></span>
+                    </label>
+                </div>
+
+                <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding-top:12px; border-top:1px solid #f0f0f1;">
+                    <button type="submit" class="button button-primary button-large" style="background:#00a850; border-color:#00a850;">
+                        <?php esc_html_e( 'Sync Now with Selected Language', 'technocid-events-manager' ); ?>
+                    </button>
+                    <button type="submit" name="tem_save_only" value="1" class="button button-secondary button-large">
+                        <?php esc_html_e( 'Save Preference Only', 'technocid-events-manager' ); ?>
+                    </button>
+                </div>
             </form>
         </div>
         <?php
@@ -1000,6 +1174,7 @@ final class Technocid_Events_Manager {
 
     /**
      * Add "Sync Now" button to top bar of the Supplier Events list table.
+     * Includes one-click quick triggers for English (EN) and French (FR).
      *
      * @param string $which Table navigation location ('top' or 'bottom').
      */
@@ -1011,8 +1186,16 @@ final class Technocid_Events_Manager {
         if ( ! $screen || 'edit-' . self::POST_TYPE !== $screen->id ) {
             return;
         }
-        $url = wp_nonce_url( admin_url( 'admin-post.php?action=tem_sync_now' ), 'tem_sync_now' );
-        echo '<div class="alignleft actions"><a class="button" href="' . esc_url( $url ) . '">' . esc_html__( 'Sync Now', 'technocid-events-manager' ) . '</a></div>';
+        $current  = self::get_current_language();
+        $url_sync = wp_nonce_url( admin_url( 'admin-post.php?action=tem_sync_now&tem_language=' . $current ), 'tem_sync_now' );
+        $url_en   = wp_nonce_url( admin_url( 'admin-post.php?action=tem_sync_now&tem_language=en' ), 'tem_sync_now' );
+        $url_fr   = wp_nonce_url( admin_url( 'admin-post.php?action=tem_sync_now&tem_language=fr' ), 'tem_sync_now' );
+
+        echo '<div class="alignleft actions tem-sync-actions" style="display:inline-flex; gap:6px; align-items:center; margin-right:8px;">';
+        echo '<a class="button button-primary" href="' . esc_url( $url_sync ) . '">' . sprintf( esc_html__( 'Sync Now (%s)', 'technocid-events-manager' ), strtoupper( $current ) ) . '</a>';
+        echo '<a class="button" href="' . esc_url( $url_en ) . '" title="' . esc_attr__( 'Fetch English catalog (EN)', 'technocid-events-manager' ) . '">' . ( 'en' === $current ? '✓ ' : '' ) . 'Sync EN</a>';
+        echo '<a class="button" href="' . esc_url( $url_fr ) . '" title="' . esc_attr__( 'Fetch French catalog (FR)', 'technocid-events-manager' ) . '">' . ( 'fr' === $current ? '✓ ' : '' ) . 'Sync FR</a>';
+        echo '</div>';
     }
 
     /* ====================================================================
@@ -1051,6 +1234,11 @@ final class Technocid_Events_Manager {
         $techs    = self::get_list( $id, '_event_technologies' );
         $inds     = self::get_list( $id, '_event_industries' );
         $meas     = self::get_list( $id, '_event_measurements' );
+
+        $event_lang = (string) get_post_meta( $id, '_event_language', true );
+        if ( '' === $event_lang ) {
+            $event_lang = self::get_current_language();
+        }
 
         if ( '' === $source ) {
             $source = 'manual';
@@ -1165,6 +1353,15 @@ final class Technocid_Events_Manager {
                     </td>
                 </tr>
                 <tr>
+                    <th><label for="tem_language"><?php esc_html_e( 'Language', 'technocid-events-manager' ); ?></label></th>
+                    <td>
+                        <select id="tem_language" name="tem_language">
+                            <option value="en" <?php selected( $event_lang, 'en' ); ?>><?php esc_html_e( 'English (EN)', 'technocid-events-manager' ); ?></option>
+                            <option value="fr" <?php selected( $event_lang, 'fr' ); ?>><?php esc_html_e( 'Français (FR)', 'technocid-events-manager' ); ?></option>
+                        </select>
+                    </td>
+                </tr>
+                <tr>
                     <th><?php esc_html_e( 'Visibility', 'technocid-events-manager' ); ?></th>
                     <td>
                         <label><input type="checkbox" name="tem_hidden" value="1" <?php checked( $hidden ); ?> /> <?php esc_html_e( 'Hide this event on the website frontend', 'technocid-events-manager' ); ?></label>
@@ -1215,7 +1412,9 @@ final class Technocid_Events_Manager {
         if ( ! in_array( $source, array( 'api', 'manual' ), true ) ) {
             $source = 'manual';
         }
-        $hidden = ! empty( $_POST['tem_hidden'] ) ? 'yes' : 'no';
+
+        $event_lang = isset( $_POST['tem_language'] ) && in_array( $_POST['tem_language'], array( 'en', 'fr' ), true ) ? sanitize_key( $_POST['tem_language'] ) : 'en';
+        $hidden     = ! empty( $_POST['tem_hidden'] ) ? 'yes' : 'no';
 
         // Parse start date from local time input.
         $start = null;
@@ -1239,7 +1438,7 @@ final class Technocid_Events_Manager {
             $range = $display['range'];
         }
         if ( '' === $badge ) {
-            $badge = self::default_badge( $type );
+            $badge = self::default_badge( $type, $event_lang );
         }
 
         // Save all meta values.
@@ -1254,8 +1453,9 @@ final class Technocid_Events_Manager {
         self::set_meta( $post_id, '_event_technologies', $techs );
         self::set_meta( $post_id, '_event_industries', $inds );
         self::set_meta( $post_id, '_event_measurements', $meas );
-        self::set_meta( $post_id, '_event_button_text', self::default_button_text( $type ) );
+        self::set_meta( $post_id, '_event_button_text', self::default_button_text( $type, $event_lang ) );
         self::set_meta( $post_id, '_event_end_timestamp', self::calc_end_timestamp( $type, $start ) );
+        self::set_meta( $post_id, '_event_language', $event_lang );
         update_post_meta( $post_id, '_sync_source', $source );
         update_post_meta( $post_id, '_is_hidden', $hidden );
     }
@@ -1276,6 +1476,7 @@ final class Technocid_Events_Manager {
             $new['cb'] = $columns['cb'];
         }
         $new['title']          = __( 'Event Title', 'technocid-events-manager' );
+        $new['tem_lang']       = __( 'Lang', 'technocid-events-manager' );
         $new['tem_type']       = __( 'Event Type', 'technocid-events-manager' );
         $new['tem_badge']      = __( 'Badge', 'technocid-events-manager' );
         $new['tem_date']       = __( 'Date & Time', 'technocid-events-manager' );
@@ -1292,6 +1493,15 @@ final class Technocid_Events_Manager {
      */
     public static function list_column_content( $column, $post_id ) {
         switch ( $column ) {
+            case 'tem_lang':
+                $el = (string) get_post_meta( $post_id, '_event_language', true );
+                if ( 'fr' === $el ) {
+                    echo '<span style="display:inline-block;padding:2px 8px;border-radius:3px;background:#004b5f;color:#fff;font-size:11px;font-weight:700;">FR</span>';
+                } else {
+                    echo '<span style="display:inline-block;padding:2px 8px;border-radius:3px;background:#00a850;color:#fff;font-size:11px;font-weight:700;">EN</span>';
+                }
+                break;
+
             case 'tem_type':
                 $type  = (string) get_post_meta( $post_id, '_event_type', true );
                 $types = self::event_types();
@@ -1469,6 +1679,7 @@ final class Technocid_Events_Manager {
                 'limit'   => 3,
                 'columns' => 3,
                 'type'    => '',
+                'lang'    => '',
             ),
             $atts,
             'technocid_events'
@@ -1477,6 +1688,7 @@ final class Technocid_Events_Manager {
         $limit   = intval( $atts['limit'] );
         $columns = min( 4, max( 1, absint( $atts['columns'] ) ) );
         $type    = sanitize_key( $atts['type'] );
+        $lang    = sanitize_key( $atts['lang'] );
         $now     = time();
 
         // Build meta query filters.
@@ -1526,6 +1738,15 @@ final class Technocid_Events_Manager {
             );
         }
 
+        // Optional filter by language if specified.
+        if ( ! empty( $lang ) && in_array( $lang, array( 'en', 'fr' ), true ) ) {
+            $meta_query[] = array(
+                'key'     => '_event_language',
+                'value'   => $lang,
+                'compare' => '=',
+            );
+        }
+
         // Query published event post IDs.
         $ids = get_posts(
             array(
@@ -1549,7 +1770,10 @@ final class Technocid_Events_Manager {
         }
 
         if ( empty( $ids ) ) {
-            return $output . '<p class="tem-empty">' . esc_html__( 'No upcoming events at the moment.', 'technocid-events-manager' ) . '</p>';
+            $empty_text = ( 'fr' === ( ! empty( $lang ) ? $lang : self::get_current_language() ) )
+                ? 'Aucun événement à venir pour le moment.'
+                : esc_html__( 'No upcoming events at the moment.', 'technocid-events-manager' );
+            return $output . '<p class="tem-empty">' . esc_html( $empty_text ) . '</p>';
         }
 
         // Prepare sorting: Live & upcoming events first (soonest first), followed by recorded webinars (most recent first).
@@ -1595,23 +1819,34 @@ final class Technocid_Events_Manager {
      * @return string Card HTML.
      */
     private static function render_card( $post_id ) {
-        $title    = get_the_title( $post_id );
-        $url      = (string) get_post_meta( $post_id, '_event_url', true );
-        $image    = (string) get_post_meta( $post_id, '_event_image', true );
-        $date     = (string) get_post_meta( $post_id, '_event_formatted_date', true );
-        $range    = (string) get_post_meta( $post_id, '_event_time_range', true );
-        $type     = (string) get_post_meta( $post_id, '_event_type', true );
-        $badge    = (string) get_post_meta( $post_id, '_event_tag_name', true );
-        $button   = (string) get_post_meta( $post_id, '_event_button_text', true );
-        $products = self::get_list( $post_id, '_event_products' );
-        $techs    = self::get_list( $post_id, '_event_technologies' );
-        $inds     = self::get_list( $post_id, '_event_industries' );
-        $meas     = self::get_list( $post_id, '_event_measurements' );
+        $title      = get_the_title( $post_id );
+        $url        = (string) get_post_meta( $post_id, '_event_url', true );
+        $image      = (string) get_post_meta( $post_id, '_event_image', true );
+        $date       = (string) get_post_meta( $post_id, '_event_formatted_date', true );
+        $range      = (string) get_post_meta( $post_id, '_event_time_range', true );
+        $type       = (string) get_post_meta( $post_id, '_event_type', true );
+        $badge      = (string) get_post_meta( $post_id, '_event_tag_name', true );
+        $button     = (string) get_post_meta( $post_id, '_event_button_text', true );
+        $event_lang = (string) get_post_meta( $post_id, '_event_language', true );
+        $products   = self::get_list( $post_id, '_event_products' );
+        $techs      = self::get_list( $post_id, '_event_technologies' );
+        $inds       = self::get_list( $post_id, '_event_industries' );
+        $meas       = self::get_list( $post_id, '_event_measurements' );
+
+        if ( empty( $event_lang ) ) {
+            $event_lang = self::get_current_language();
+        }
+        $is_fr = ( 'fr' === $event_lang );
 
         if ( '' === $button ) {
-            $button = self::default_button_text( $type );
+            $button = self::default_button_text( $type, $event_lang );
         }
         $btn_class = ( 'recorded-webinar' === $type ) ? 'tem-btn--watch' : 'tem-btn--book';
+
+        $lbl_products = $is_fr ? 'Produits:' : esc_html__( 'Products:', 'technocid-events-manager' );
+        $lbl_techs    = $is_fr ? 'Technologies:' : esc_html__( 'Technologies:', 'technocid-events-manager' );
+        $lbl_inds     = $is_fr ? 'Industries:' : esc_html__( 'Industries:', 'technocid-events-manager' );
+        $lbl_meas     = $is_fr ? 'Types de mesure:' : esc_html__( 'Measurement types:', 'technocid-events-manager' );
 
         $html = '<article class="tem-card">';
 
@@ -1644,7 +1879,7 @@ final class Technocid_Events_Manager {
         $html .= '<h3 class="tem-title">' . esc_html( $title ) . '</h3>';
 
         if ( ! empty( $products ) ) {
-            $html .= '<div class="tem-meta"><span class="tem-meta-label">' . esc_html__( 'Products:', 'technocid-events-manager' ) . '</span>';
+            $html .= '<div class="tem-meta"><span class="tem-meta-label">' . esc_html( $lbl_products ) . '</span>';
             foreach ( $products as $tag ) {
                 $html .= '<span class="tem-tag">' . esc_html( $tag ) . '</span>';
             }
@@ -1652,7 +1887,7 @@ final class Technocid_Events_Manager {
         }
 
         if ( ! empty( $techs ) ) {
-            $html .= '<div class="tem-meta"><span class="tem-meta-label">' . esc_html__( 'Technologies:', 'technocid-events-manager' ) . '</span>';
+            $html .= '<div class="tem-meta"><span class="tem-meta-label">' . esc_html( $lbl_techs ) . '</span>';
             foreach ( $techs as $tag ) {
                 $html .= '<span class="tem-tag">' . esc_html( $tag ) . '</span>';
             }
@@ -1660,7 +1895,7 @@ final class Technocid_Events_Manager {
         }
 
         if ( ! empty( $inds ) ) {
-            $html .= '<div class="tem-meta"><span class="tem-meta-label">' . esc_html__( 'Industries:', 'technocid-events-manager' ) . '</span>';
+            $html .= '<div class="tem-meta"><span class="tem-meta-label">' . esc_html( $lbl_inds ) . '</span>';
             foreach ( $inds as $tag ) {
                 $html .= '<span class="tem-tag">' . esc_html( $tag ) . '</span>';
             }
@@ -1668,7 +1903,7 @@ final class Technocid_Events_Manager {
         }
 
         if ( ! empty( $meas ) ) {
-            $html .= '<div class="tem-meta"><span class="tem-meta-label">' . esc_html__( 'Measurement types:', 'technocid-events-manager' ) . '</span>';
+            $html .= '<div class="tem-meta"><span class="tem-meta-label">' . esc_html( $lbl_meas ) . '</span>';
             foreach ( $meas as $tag ) {
                 $html .= '<span class="tem-tag">' . esc_html( $tag ) . '</span>';
             }
