@@ -189,6 +189,12 @@ class TEM_Sync
 
         // 3. Event type slug.
         $type = isset($item['type']) && is_string($item['type']) ? sanitize_key($item['type']) : 'other';
+        if ( ( 'other' === $type || empty( $type ) ) && ! empty( $item['eventTagName'] ) && is_string( $item['eventTagName'] ) ) {
+            $tag_lower = strtolower( trim( $item['eventTagName'] ) );
+            if ( strpos( $tag_lower, 'meeting' ) !== false || strpos( $tag_lower, 'networking' ) !== false ) {
+                $type = 'meeting-networking';
+            }
+        }
 
         // 4. Parse start date & time.
         $start = null;

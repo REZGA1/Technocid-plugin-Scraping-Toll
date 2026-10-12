@@ -361,6 +361,7 @@ class TEM_Admin {
         $url         = (string) get_post_meta( $id, '_event_url', true );
         $image       = (string) get_post_meta( $id, '_event_image', true );
         $type        = (string) get_post_meta( $id, '_event_type', true );
+        $custom_type = (string) get_post_meta( $id, '_event_custom_type', true );
         $badge       = (string) get_post_meta( $id, '_event_tag_name', true );
         $range       = (string) get_post_meta( $id, '_event_time_range', true );
         $source      = (string) get_post_meta( $id, '_sync_source', true );
@@ -463,6 +464,10 @@ class TEM_Admin {
                                 <option value="<?php echo esc_attr( $value ); ?>" <?php selected( $type, $value ); ?>><?php echo esc_html( $label ); ?></option>
                             <?php endforeach; ?>
                         </select>
+                        <div id="tem_custom_type_wrap" style="<?php echo ( 'other' === $type ) ? 'margin-top:10px;' : 'display:none; margin-top:10px;'; ?>">
+                            <input type="text" id="tem_custom_type" name="tem_custom_type" value="<?php echo esc_attr( $custom_type ); ?>" placeholder="<?php esc_attr_e( 'Enter custom event type name (optional)...', 'technocid-events-manager' ); ?>" style="max-width:360px;" />
+                            <p class="description"><?php esc_html_e( 'Specify a custom label for this event type if needed.', 'technocid-events-manager' ); ?></p>
+                        </div>
                     </td>
                 </tr>
                 <tr>
@@ -472,6 +477,7 @@ class TEM_Admin {
                         <datalist id="tem-badges">
                             <option value="Trade Show &amp; Expo"></option>
                             <option value="Class &amp; Workshop"></option>
+                            <option value="Meeting &amp; Networking"></option>
                             <option value="Webinar - Recorded"></option>
                             <option value="Webinar - Live"></option>
                         </datalist>
@@ -618,6 +624,15 @@ class TEM_Admin {
                 }
             });
 
+            $('#tem_type').on('change', function() {
+                if ($(this).val() === 'other') {
+                    $('#tem_custom_type_wrap').slideDown(150);
+                    $('#tem_custom_type').focus();
+                } else {
+                    $('#tem_custom_type_wrap').slideUp(150);
+                }
+            });
+
             $('#tem_auto_delete').on('change', function() {
                 if ($(this).is(':checked')) {
                     $('#tem_expiry_custom_wrap').slideDown(150);
@@ -657,6 +672,10 @@ class TEM_Admin {
         $type = isset( $_POST['tem_type'] ) ? sanitize_key( wp_unslash( $_POST['tem_type'] ) ) : 'other';
         if ( '' === $type ) {
             $type = 'other';
+        }
+        $custom_type = isset( $_POST['tem_custom_type'] ) ? sanitize_text_field( wp_unslash( $_POST['tem_custom_type'] ) ) : '';
+        if ( 'other' !== $type ) {
+            $custom_type = '';
         }
 
         $badge     = isset( $_POST['tem_badge'] ) ? sanitize_text_field( wp_unslash( $_POST['tem_badge'] ) ) : '';
@@ -727,7 +746,11 @@ class TEM_Admin {
             $range = $display['range'];
         }
         if ( '' === $badge ) {
-            $badge = TEM_Helpers::default_badge( $type, $event_lang );
+            if ( 'other' === $type && '' !== $custom_type ) {
+                $badge = $custom_type;
+            } else {
+                $badge = TEM_Helpers::default_badge( $type, $event_lang );
+            }
         }
 
         // Save all meta values.
@@ -737,6 +760,7 @@ class TEM_Admin {
         TEM_Helpers::set_meta( $post_id, '_event_formatted_date', $display['date'] );
         TEM_Helpers::set_meta( $post_id, '_event_time_range', $range );
         TEM_Helpers::set_meta( $post_id, '_event_type', $type );
+        TEM_Helpers::set_meta( $post_id, '_event_custom_type', $custom_type );
         TEM_Helpers::set_meta( $post_id, '_event_tag_name', $badge );
         TEM_Helpers::set_meta( $post_id, '_event_products', $products );
         TEM_Helpers::set_meta( $post_id, '_event_technologies', $techs );
@@ -799,9 +823,14 @@ class TEM_Admin {
                 break;
 
             case 'tem_type':
-                $type  = (string) get_post_meta( $post_id, '_event_type', true );
-                $types = TEM_Helpers::event_types();
-                echo esc_html( isset( $types[ $type ] ) ? $types[ $type ] : $type );
+                $type   = (string) get_post_meta( $post_id, '_event_type', true );
+                $custom = (string) get_post_meta( $post_id, '_event_custom_type', true );
+                if ( 'other' === $type && '' !== $custom ) {
+                    echo esc_html( $custom );
+                } else {
+                    $types = TEM_Helpers::event_types();
+                    echo esc_html( isset( $types[ $type ] ) ? $types[ $type ] : $type );
+                }
                 break;
 
             case 'tem_badge':

@@ -37,11 +37,12 @@ class TEM_Helpers {
      */
     public static function event_types() {
         return array(
-            'in-person-event'  => __( 'In-person event (Trade show)', 'technocid-events-manager' ),
-            'user-training'    => __( 'User training (Class / Workshop)', 'technocid-events-manager' ),
-            'live-webinar'     => __( 'Live webinar', 'technocid-events-manager' ),
-            'recorded-webinar' => __( 'Recorded webinar', 'technocid-events-manager' ),
-            'other'            => __( 'Other', 'technocid-events-manager' ),
+            'in-person-event'    => __( 'In-person event (Trade show)', 'technocid-events-manager' ),
+            'user-training'      => __( 'User training (Class / Workshop)', 'technocid-events-manager' ),
+            'meeting-networking' => __( 'Meeting & Networking', 'technocid-events-manager' ),
+            'live-webinar'       => __( 'Live webinar', 'technocid-events-manager' ),
+            'recorded-webinar'   => __( 'Recorded webinar', 'technocid-events-manager' ),
+            'other'              => __( 'Other', 'technocid-events-manager' ),
         );
     }
 
@@ -88,6 +89,8 @@ class TEM_Helpers {
                     return 'Trade Show & Expo';
                 case 'user-training':
                     return 'Class & Workshop';
+                case 'meeting-networking':
+                    return 'Meeting & Networking';
                 case 'recorded-webinar':
                     return 'Webinar - Recorded';
                 case 'live-webinar':
@@ -103,6 +106,8 @@ class TEM_Helpers {
                 return 'Trade Show & Expo';
             case 'user-training':
                 return 'Class & Workshop';
+            case 'meeting-networking':
+                return 'Meeting & Networking';
             case 'recorded-webinar':
                 return 'Webinar - Recorded';
             case 'live-webinar':
