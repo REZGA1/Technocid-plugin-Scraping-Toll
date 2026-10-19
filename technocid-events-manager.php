@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Technocid Events Manager
  * Description:       Syncs Malvern Panalytical event banners (Overview card style), with manual admin controls, fail-safe sync engine, and the [technocid_events] shortcode. Developed by Rezig Abderrahmane.
- * Version:           1.5.0
+ * Version:           1.6.0
  * Requires at least: 5.6
  * Requires PHP:      7.4
  * Author:            REZGA
@@ -31,7 +31,7 @@ if ( ! defined( 'TEM_PLUGIN_URL' ) ) {
     define( 'TEM_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 }
 if ( ! defined( 'TEM_VERSION' ) ) {
-    define( 'TEM_VERSION', '1.5.0' );
+    define( 'TEM_VERSION', '1.6.0' );
 }
 
 /**
@@ -72,9 +72,9 @@ final class Technocid_Events_Manager {
     const CRON_HOOK        = 'tem_cron_sync';
 
     /**
-     * Recurrence interval name registered for WP-Cron (every 2 hours).
+     * Recurrence interval name registered for WP-Cron (every 12 hours).
      */
-    const CRON_INTERVAL    = 'tem_every_two_hours';
+    const CRON_INTERVAL    = 'tem_every_twelve_hours';
 
     /**
      * Default local timezone for event date/time display and calculations.
@@ -99,7 +99,7 @@ final class Technocid_Events_Manager {
     /**
      * User-Agent header sent during API requests identifying this plugin honestly.
      */
-    const USER_AGENT       = 'TechnocidEventsManager/1.5.0';
+    const USER_AGENT       = 'TechnocidEventsManager/1.6.0';
 
     /**
      * Load modular component classes.
@@ -128,11 +128,15 @@ final class Technocid_Events_Manager {
         add_action( 'init', array( __CLASS__, 'register_post_type' ) );
         add_action( 'init', array( __CLASS__, 'maybe_schedule' ) );
 
-        // Hook the background sync engine to the cron event.
-        add_action( self::CRON_HOOK, array( 'TEM_Sync', 'run_sync' ) );
+        // Hook the background sync engine to the cron event (runs sequential dual sync).
+        add_action( self::CRON_HOOK, array( 'TEM_Sync', 'run_cron_sync' ) );
 
         // Periodic check to trash expired events marked for auto-deletion.
         add_action( 'init', array( 'TEM_Helpers', 'maybe_trash_expired_events' ) );
+
+        // Configure resilient cURL parameters and timeout for external API requests.
+        add_action( 'http_api_curl', array( 'TEM_Helpers', 'customize_curl' ), 10, 3 );
+        add_filter( 'http_request_timeout', array( 'TEM_Helpers', 'filter_request_timeout' ), 10, 2 );
 
         // Initialize frontend shortcode handler.
         TEM_Frontend::init();
@@ -193,9 +197,13 @@ final class Technocid_Events_Manager {
      * @return array Modified schedules list.
      */
     public static function add_cron_schedule( $schedules ) {
-        $schedules[ self::CRON_INTERVAL ] = array(
+        $schedules['tem_every_two_hours'] = array(
             'interval' => 2 * HOUR_IN_SECONDS,
             'display'  => __( 'Every 2 hours', 'technocid-events-manager' ),
+        );
+        $schedules[ self::CRON_INTERVAL ] = array(
+            'interval' => 12 * HOUR_IN_SECONDS,
+            'display'  => __( 'Every 12 hours', 'technocid-events-manager' ),
         );
         return $schedules;
     }

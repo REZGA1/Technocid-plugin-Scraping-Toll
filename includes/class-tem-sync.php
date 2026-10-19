@@ -41,6 +41,11 @@ class TEM_Sync
             );
         }
 
+        // Allow sufficient execution time for network retries and processing.
+        if ( function_exists( 'set_time_limit' ) ) {
+            @set_time_limit( 180 );
+        }
+
         // Set lock transient for 5 minutes.
         set_transient(Technocid_Events_Manager::LOCK_KEY, 1, 5 * MINUTE_IN_SECONDS);
 
@@ -78,6 +83,81 @@ class TEM_Sync
     }
 
     /**
+     * Entry point for WP-Cron scheduled synchronization.
+     * Sequentially executes French then English sync to keep all supplier banners fresh.
+     *
+     * @return array
+     */
+    public static function run_cron_sync()
+    {
+        return self::run_sync_both();
+    }
+
+    /**
+     * Run sequential synchronization for both languages (FR first, then EN).
+     * Prevents race conditions, avoids simultaneous memory spikes, and preserves
+     * the active frontend display language.
+     *
+     * @return array Combined result summary.
+     */
+    public static function run_sync_both()
+    {
+        // Prevent concurrent execution if another sync is currently running.
+        if (get_transient(Technocid_Events_Manager::LOCK_KEY)) {
+            return array(
+                'status'   => 'locked',
+                'language' => 'both',
+                'message'  => __('A sync is already running. Please try again in a few moments.', 'technocid-events-manager'),
+                'time'     => time(),
+            );
+        }
+
+        // Set lock for 8 minutes to cover both sync passes safely.
+        set_transient(Technocid_Events_Manager::LOCK_KEY, 1, 8 * MINUTE_IN_SECONDS);
+
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(300);
+        }
+
+        try {
+            // Pass 1: Sync French
+            $res_fr = self::do_sync('fr');
+
+            // Brief pause (1 sec) between requests to let server sockets breathe
+            sleep(1);
+
+            // Pass 2: Sync English
+            $res_en = self::do_sync('en');
+        } finally {
+            delete_transient(Technocid_Events_Manager::LOCK_KEY);
+        }
+
+        $success = ('success' === $res_fr['status'] && 'success' === $res_en['status']);
+        $result  = array(
+            'status'   => $success ? 'success' : (('success' === $res_fr['status'] || 'success' === $res_en['status']) ? 'partial' : 'aborted'),
+            'language' => 'both',
+            'time'     => time(),
+            'message'  => sprintf(
+                /* translators: 1: FR message, 2: EN message */
+                __('Dual Sync completed. FR: %1$s | EN: %2$s', 'technocid-events-manager'),
+                $res_fr['message'],
+                $res_en['message']
+            ),
+            'fr'       => $res_fr,
+            'en'       => $res_en,
+        );
+
+        update_option(Technocid_Events_Manager::OPTION_LAST_SYNC, $result, false);
+        if ($success) {
+            update_option('tem_sync_fail_count', 0, false);
+            update_option('tem_last_successful_sync_time', time(), false);
+            delete_option('tem_last_sync_error_details');
+        }
+
+        return $result;
+    }
+
+    /**
      * Build standard error response array when sync aborts without touching existing data.
      *
      * @param string $message Abort reason message.
@@ -105,22 +185,28 @@ class TEM_Sync
     /**
      * Map existing event posts by their target URL (_event_url).
      *
+     * @param string $lang Optional language code ('en' or 'fr') to restrict mapping.
      * @return array [ url => post_id ]
      */
-    public static function existing_map()
+    public static function existing_map($lang = '')
     {
-        $ids = get_posts(
-            array(
-                'post_type'        => Technocid_Events_Manager::POST_TYPE,
-                'post_status'      => array('publish', 'draft', 'pending', 'future', 'private', 'trash'),
-                'posts_per_page'   => -1,
-                'fields'           => 'ids',
-                'orderby'          => 'ID',
-                'order'            => 'ASC',
-                'no_found_rows'    => true,
-                'suppress_filters' => true,
-            )
+        $args = array(
+            'post_type'        => Technocid_Events_Manager::POST_TYPE,
+            'post_status'      => array('publish', 'draft', 'pending', 'future', 'private', 'trash'),
+            'posts_per_page'   => -1,
+            'fields'           => 'ids',
+            'orderby'          => 'ID',
+            'order'            => 'ASC',
+            'no_found_rows'    => true,
+            'suppress_filters' => true,
         );
+
+        if (! empty($lang)) {
+            $args['meta_key']   = '_event_language';
+            $args['meta_value'] = $lang;
+        }
+
+        $ids = get_posts($args);
 
         $map = array();
         foreach ($ids as $id) {
@@ -295,15 +381,11 @@ class TEM_Sync
         $api_url     = TEM_Helpers::get_api_url($lang);
         $accept_lang = ('fr' === $lang) ? 'fr-FR,fr;q=0.9,en;q=0.8' : 'en-US,en;q=0.9';
 
-        // Step 1: Make HTTP GET request to Malvern Panalytical API for selected language.
-        $response = wp_remote_get(
+        // Step 1: Make HTTP GET request to Malvern Panalytical API with auto-retries and optimized timeouts.
+        $response = TEM_Helpers::fetch_api(
             $api_url,
             array(
-                'timeout'     => 25,
-                'redirection' => 5,
-                'user-agent'  => apply_filters('tem_user_agent', Technocid_Events_Manager::USER_AGENT),
-                'headers'     => array(
-                    'Accept'          => 'application/json, text/plain, */*',
+                'headers' => array(
                     'Accept-Language' => $accept_lang,
                 ),
             )
@@ -397,7 +479,7 @@ class TEM_Sync
 
         // Step 4: Synchronize events into the WordPress database.
         $now      = time();
-        $map      = self::existing_map();
+        $map      = self::existing_map($lang);
         $created  = 0;
         $updated  = 0;
         $restored = 0;
@@ -475,15 +557,24 @@ class TEM_Sync
             ++$created;
         }
 
-        // Step 5: Automatically set API-synced events that are no longer in the API or have expired to 'draft'.
+        // Step 5: Automatically set API-synced events of THIS language that are no longer in the API or have expired to 'draft'.
         $api_posts = get_posts(
             array(
                 'post_type'        => Technocid_Events_Manager::POST_TYPE,
                 'post_status'      => 'publish',
                 'posts_per_page'   => -1,
                 'fields'           => 'ids',
-                'meta_key'         => '_sync_source',
-                'meta_value'       => 'api',
+                'meta_query'       => array(
+                    'relation' => 'AND',
+                    array(
+                        'key'   => '_sync_source',
+                        'value' => 'api',
+                    ),
+                    array(
+                        'key'   => '_event_language',
+                        'value' => $lang,
+                    ),
+                ),
                 'no_found_rows'    => true,
                 'suppress_filters' => true,
             )

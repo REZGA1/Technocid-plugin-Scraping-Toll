@@ -334,7 +334,7 @@ class TEM_Frontend {
         $columns       = min( 4, max( 1, absint( $atts['columns'] ) ) );
         $container     = in_array( $atts['container'], array( 'wide', 'standard' ), true ) ? $atts['container'] : 'wide';
         $type          = sanitize_key( $atts['type'] );
-        $lang          = in_array( $atts['lang'], array( 'en', 'fr' ), true ) ? sanitize_key( $atts['lang'] ) : '';
+        $lang          = in_array( $atts['lang'], array( 'en', 'fr', 'all' ), true ) ? sanitize_key( $atts['lang'] ) : '';
         $date_position = in_array( $atts['date_position'], array( 'default', 'top' ), true ) ? sanitize_key( $atts['date_position'] ) : 'default';
         $now           = time();
 
@@ -365,11 +365,13 @@ class TEM_Frontend {
             );
         }
 
-        // Optional filter by language if specified.
-        if ( ! empty( $lang ) ) {
+        // Filter by language: If 'both' or 'all', display all banners together.
+        // Otherwise, strictly filter by the active button language ('fr' or 'en').
+        $target_lang = ! empty( $lang ) ? $lang : TEM_Helpers::get_current_language();
+        if ( 'all' !== $target_lang && 'both' !== $target_lang ) {
             $meta_query[] = array(
                 'key'     => '_event_language',
-                'value'   => $lang,
+                'value'   => $target_lang,
                 'compare' => '=',
             );
         }

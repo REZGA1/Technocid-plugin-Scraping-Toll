@@ -54,11 +54,11 @@ class TEM_Helpers {
      */
     public static function get_current_language() {
         $saved = get_option( Technocid_Events_Manager::OPTION_LANGUAGE );
-        if ( in_array( $saved, array( 'en', 'fr' ), true ) ) {
+        if ( in_array( $saved, array( 'en', 'fr', 'both' ), true ) ) {
             return $saved;
         }
 
-        // Default language fallback. To make English the default in the future, change 'fr' to 'en'.
+        // Default language fallback is French.
         return 'fr';
     }
 
@@ -382,6 +382,119 @@ class TEM_Helpers {
     }
 
     /**
+     * Tune cURL options specifically for Malvern Panalytical API endpoints.
+     * Overrides WordPress's default 10-second CURLOPT_CONNECTTIMEOUT and forces IPv4
+     * to eliminate connection timeouts caused by slow DNS/TLS handshakes or IPv6 routing issues.
+     *
+     * @param resource|\CurlHandle $handle      cURL resource handle.
+     * @param array                $parsed_args Request arguments.
+     * @param string               $url         Request URL.
+     */
+    public static function customize_curl( $handle, $parsed_args, $url ) {
+        if ( ! is_string( $url ) || false === strpos( $url, 'malvernpanalytical.com' ) ) {
+            return;
+        }
+
+        if ( ! is_resource( $handle ) && ! is_object( $handle ) ) {
+            return;
+        }
+
+        // Increase connection timeout from WordPress default 10s to 30s.
+        $connect_timeout = (int) apply_filters( 'tem_connect_timeout', 30 );
+        curl_setopt( $handle, CURLOPT_CONNECTTIMEOUT, $connect_timeout );
+
+        // Ensure total operation timeout is sufficient (45s).
+        $total_timeout = (int) apply_filters( 'tem_http_timeout', 45 );
+        curl_setopt( $handle, CURLOPT_TIMEOUT, $total_timeout );
+
+        // Force IPv4 if supported, bypassing dual-stack IPv6 routing delays.
+        if ( defined( 'CURLOPT_IPRESOLVE' ) && defined( 'CURL_IPRESOLVE_V4' ) ) {
+            curl_setopt( $handle, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4 );
+        }
+    }
+
+    /**
+     * Filter the timeout for HTTP requests targeting Malvern Panalytical API.
+     *
+     * @param int|float $timeout Timeout in seconds.
+     * @param string    $url     Request URL.
+     * @return int|float Modified timeout.
+     */
+    public static function filter_request_timeout( $timeout, $url ) {
+        if ( is_string( $url ) && false !== strpos( $url, 'malvernpanalytical.com' ) ) {
+            $tem_timeout = (int) apply_filters( 'tem_http_timeout', 45 );
+            return max( (int) $timeout, $tem_timeout );
+        }
+        return $timeout;
+    }
+
+    /**
+     * Resilient HTTP GET client for Malvern Panalytical API.
+     * Features automatic retry mechanism with staggered backoff for transient timeouts and connection drops.
+     *
+     * @param string $url         Target API endpoint URL.
+     * @param array  $custom_args Custom arguments for wp_remote_get.
+     * @param int    $max_retries Number of attempts (default 3).
+     * @return array|\WP_Error   Response array or WP_Error on final failure.
+     */
+    public static function fetch_api( $url, $custom_args = array(), $max_retries = 3 ) {
+        if ( function_exists( 'set_time_limit' ) ) {
+            @set_time_limit( 120 );
+        }
+
+        $timeout     = (int) apply_filters( 'tem_http_timeout', 45 );
+        $max_retries = max( 1, (int) apply_filters( 'tem_max_retries', $max_retries ) );
+
+        $defaults = array(
+            'timeout'     => $timeout,
+            'redirection' => 5,
+            'user-agent'  => apply_filters( 'tem_user_agent', Technocid_Events_Manager::USER_AGENT ),
+            'headers'     => array(
+                'Accept' => 'application/json, text/plain, */*',
+            ),
+        );
+
+        $parsed_args = wp_parse_args( $custom_args, $defaults );
+        if ( isset( $custom_args['headers'] ) && is_array( $custom_args['headers'] ) ) {
+            $parsed_args['headers'] = array_merge( $defaults['headers'], $custom_args['headers'] );
+        }
+
+        $response   = null;
+        $last_error = null;
+
+        for ( $attempt = 1; $attempt <= $max_retries; $attempt++ ) {
+            $response = wp_remote_get( $url, $parsed_args );
+
+            if ( ! is_wp_error( $response ) ) {
+                $code = (int) wp_remote_retrieve_response_code( $response );
+
+                // If success (200), or client error that won't change with retry (400-499 except 429), return immediately.
+                if ( 200 === $code || ( $code >= 400 && $code < 500 && 429 !== $code ) ) {
+                    return $response;
+                }
+
+                // If 5xx server error or 429 rate limit, wait and retry if attempts remain
+                if ( $attempt < $max_retries ) {
+                    sleep( $attempt );
+                    continue;
+                }
+
+                return $response;
+            }
+
+            // WP_Error encountered (e.g. timeout / connection failure)
+            $last_error = $response;
+
+            if ( $attempt < $max_retries ) {
+                // Staggered backoff: 1s before attempt 2, 2s before attempt 3
+                sleep( $attempt );
+            }
+        }
+
+        return $last_error ? $last_error : $response;
+    }
+
+    /**
      * Diagnostic test of the Malvern Panalytical API connection and JSON structure.
      * Safely probes the endpoint without modifying any database records.
      *
@@ -396,17 +509,14 @@ class TEM_Helpers {
         $api_url     = self::get_api_url( $lang );
         $accept_lang = ( 'fr' === $lang ) ? 'fr-FR,fr;q=0.9,en;q=0.8' : 'en-US,en;q=0.9';
 
-        $response = wp_remote_get(
+        $response = self::fetch_api(
             $api_url,
             array(
-                'timeout'     => 15,
-                'redirection' => 5,
-                'user-agent'  => Technocid_Events_Manager::USER_AGENT,
-                'headers'     => array(
-                    'Accept'          => 'application/json, text/plain, */*',
+                'headers' => array(
                     'Accept-Language' => $accept_lang,
                 ),
-            )
+            ),
+            2
         );
 
         if ( is_wp_error( $response ) ) {

@@ -41,6 +41,9 @@ class TEM_Admin {
         // Add "Sync Now" quick button above the Event list table in All Events.
         add_action( 'manage_posts_extra_tablenav', array( __CLASS__, 'list_sync_button' ) );
 
+        // Filter events by language in Admin Event list table.
+        add_action( 'pre_get_posts', array( __CLASS__, 'filter_admin_posts_by_language' ) );
+
         // Register dedicated "Settings" sub-menu.
         add_action( 'admin_menu', array( __CLASS__, 'register_settings_page' ) );
 
@@ -66,22 +69,11 @@ class TEM_Admin {
         }
         check_admin_referer( 'tem_sync_now' );
 
-        $lang = '';
-        if ( isset( $_REQUEST['tem_language'] ) ) {
-            $req_lang = sanitize_key( wp_unslash( $_REQUEST['tem_language'] ) );
-            if ( in_array( $req_lang, array( 'en', 'fr' ), true ) ) {
-                $lang = $req_lang;
-                update_option( Technocid_Events_Manager::OPTION_LANGUAGE, $lang );
-            }
-        }
-        if ( empty( $lang ) ) {
-            $lang = TEM_Helpers::get_current_language();
-        }
-
-        TEM_Sync::run_sync( $lang );
+        // Always run dual sync to keep both language catalogs fresh.
+        TEM_Sync::run_sync_both();
 
         $redirect = admin_url( 'edit.php?post_type=' . Technocid_Events_Manager::POST_TYPE );
-        wp_safe_redirect( add_query_arg( array( 'tem_synced' => '1', 'tem_lang' => $lang ), $redirect ) );
+        wp_safe_redirect( add_query_arg( array( 'tem_synced' => '1' ), $redirect ) );
         exit;
     }
 
@@ -325,16 +317,77 @@ class TEM_Admin {
         if ( ! $screen || 'edit-' . Technocid_Events_Manager::POST_TYPE !== $screen->id ) {
             return;
         }
-        $current  = TEM_Helpers::get_current_language();
-        $url_sync = wp_nonce_url( admin_url( 'admin-post.php?action=tem_sync_now&tem_language=' . $current ), 'tem_sync_now' );
-        $url_en   = wp_nonce_url( admin_url( 'admin-post.php?action=tem_sync_now&tem_language=en' ), 'tem_sync_now' );
-        $url_fr   = wp_nonce_url( admin_url( 'admin-post.php?action=tem_sync_now&tem_language=fr' ), 'tem_sync_now' );
+        $current = TEM_Helpers::get_current_language(); // 'fr', 'en', or 'both'
 
-        echo '<div class="alignleft actions tem-sync-actions" style="display:inline-flex; gap:6px; align-items:center; margin-right:8px;">';
-        echo '<a class="button button-primary" href="' . esc_url( $url_sync ) . '">' . sprintf( esc_html__( 'Sync Now (%s)', 'technocid-events-manager' ), strtoupper( $current ) ) . '</a>';
-        echo '<a class="button" href="' . esc_url( $url_en ) . '" title="' . esc_attr__( 'Fetch English catalog (EN)', 'technocid-events-manager' ) . '">' . ( 'en' === $current ? '✓ ' : '' ) . 'Sync EN</a>';
-        echo '<a class="button" href="' . esc_url( $url_fr ) . '" title="' . esc_attr__( 'Fetch French catalog (FR)', 'technocid-events-manager' ) . '">' . ( 'fr' === $current ? '✓ ' : '' ) . 'Sync FR</a>';
+        // Single primary sync button:
+        $url_sync = wp_nonce_url( admin_url( 'admin-post.php?action=tem_sync_now' ), 'tem_sync_now' );
+
+        // Language & display selector buttons:
+        $base_url = admin_url( 'edit.php?post_type=' . Technocid_Events_Manager::POST_TYPE );
+        $url_all  = add_query_arg( array( 'tem_lang_filter' => 'all' ), $base_url );
+        $url_fr   = add_query_arg( array( 'tem_lang_filter' => 'fr' ), $base_url );
+        $url_en   = add_query_arg( array( 'tem_lang_filter' => 'en' ), $base_url );
+
+        echo '<div class="alignleft actions tem-sync-actions" style="display:inline-flex; gap:8px; align-items:center; margin-right:12px; flex-wrap:wrap;">';
+
+        // 1. Single Sync Button (syncs both FR and EN from supplier)
+        echo '<a class="button button-primary" href="' . esc_url( $url_sync ) . '" style="background:#004b56;border-color:#004b56;font-weight:600;" title="' . esc_attr__( 'Sync all events from Malvern Panalytical (FR + EN) in the background', 'technocid-events-manager' ) . '">🔄 ' . esc_html__( 'Sync Events', 'technocid-events-manager' ) . '</a>';
+
+        // Vertical divider
+        echo '<span style="border-left:1px solid #c3c4c7; height:20px; margin:0 4px; display:inline-block;"></span>';
+
+        // 2. Active Display Selector / Filter buttons
+        echo '<span style="font-size:12px; font-weight:600; color:#50575e;">' . esc_html__( 'Display on Site:', 'technocid-events-manager' ) . '</span>';
+
+        $is_all = ( 'both' === $current );
+        $is_fr  = ( 'fr' === $current );
+        $is_en  = ( 'en' === $current );
+
+        $style_active   = 'background:#004b56;color:#fff;border-color:#004b56;font-weight:700;';
+        $style_inactive = 'background:#f6f7f7;color:#2c3338;border-color:#c3c4c7;';
+
+        echo '<a class="button" href="' . esc_url( $url_all ) . '" style="' . ( $is_all ? $style_active : $style_inactive ) . '" title="' . esc_attr__( 'Display both French and English banners on the website', 'technocid-events-manager' ) . '">' . ( $is_all ? '✓ ' : '' ) . esc_html__( 'All Banners (FR & EN)', 'technocid-events-manager' ) . '</a>';
+        echo '<a class="button" href="' . esc_url( $url_fr ) . '" style="' . ( $is_fr ? $style_active : $style_inactive ) . '" title="' . esc_attr__( 'Display only French banners on the website (hide English)', 'technocid-events-manager' ) . '">' . ( $is_fr ? '✓ ' : '' ) . esc_html__( 'French (FR)', 'technocid-events-manager' ) . '</a>';
+        echo '<a class="button" href="' . esc_url( $url_en ) . '" style="' . ( $is_en ? $style_active : $style_inactive ) . '" title="' . esc_attr__( 'Display only English banners on the website (hide French)', 'technocid-events-manager' ) . '">' . ( $is_en ? '✓ ' : '' ) . esc_html__( 'English (EN)', 'technocid-events-manager' ) . '</a>';
+
         echo '</div>';
+    }
+
+    /**
+     * Filter admin post list by selected language (FR, EN, or All), and save active display language for website.
+     *
+     * @param WP_Query $query The current WP_Query instance.
+     */
+    public static function filter_admin_posts_by_language( $query ) {
+        if ( ! is_admin() || ! $query->is_main_query() ) {
+            return;
+        }
+
+        $screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+        if ( ! $screen || 'edit-' . Technocid_Events_Manager::POST_TYPE !== $screen->id ) {
+            return;
+        }
+
+        // 1. If user clicked one of the display buttons, update the saved site display language:
+        if ( isset( $_GET['tem_lang_filter'] ) ) {
+            $clicked_lang = sanitize_key( $_GET['tem_lang_filter'] );
+            if ( in_array( $clicked_lang, array( 'en', 'fr', 'all', 'both' ), true ) ) {
+                $save_lang = ( 'all' === $clicked_lang ) ? 'both' : $clicked_lang;
+                update_option( Technocid_Events_Manager::OPTION_LANGUAGE, $save_lang );
+            }
+        }
+
+        // 2. Filter the admin table based on the active selection:
+        $active_lang = TEM_Helpers::get_current_language(); // 'fr', 'en', or 'both'
+        if ( in_array( $active_lang, array( 'en', 'fr' ), true ) ) {
+            $meta_query   = (array) $query->get( 'meta_query' );
+            $meta_query[] = array(
+                'key'     => '_event_language',
+                'value'   => $active_lang,
+                'compare' => '=',
+            );
+            $query->set( 'meta_query', $meta_query );
+        }
     }
 
     /**
