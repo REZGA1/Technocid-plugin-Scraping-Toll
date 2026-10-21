@@ -22,10 +22,12 @@ function tem_uninstall_cleanup_site() {
 
     // 1. Clear scheduled background cron synchronization.
     wp_clear_scheduled_hook( 'tem_cron_sync' );
+    wp_clear_scheduled_hook( 'tem_visitor_sync_hook' );
 
     // 2. Delete plugin transients.
     delete_transient( 'tem_sync_lock' );
     delete_transient( 'tem_last_trash_check' );
+    delete_transient( 'tem_visitor_sync_throttle' );
 
     // 3. Delete all registered plugin options.
     $options = array(

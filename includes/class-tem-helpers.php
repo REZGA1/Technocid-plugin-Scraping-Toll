@@ -239,12 +239,19 @@ class TEM_Helpers {
      *
      * @param string                  $type  Event type slug.
      * @param DateTimeImmutable|null $start Event start datetime.
+     * @param DateTimeImmutable|null $end   Optional event end datetime.
      * @return int Unix timestamp or 0.
      */
-    public static function calc_end_timestamp( $type, $start ) {
+    public static function calc_end_timestamp( $type, $start, $end = null ) {
         if ( 'recorded-webinar' === $type || ! ( $start instanceof DateTimeImmutable ) ) {
             return 0;
         }
+
+        // When an explicit end datetime is available, use its exact timestamp for pinpoint accuracy.
+        if ( $end instanceof DateTimeImmutable ) {
+            return $end->getTimestamp();
+        }
+
         $ts = $start->getTimestamp();
         switch ( $type ) {
             case 'in-person-event':
@@ -320,6 +327,53 @@ class TEM_Helpers {
         }
 
         return 0;
+    }
+
+    /**
+     * Trigger a smart visitor-driven synchronization:
+     * When visitors are browsing events, sync at most once every 10 minutes to guarantee
+     * real-time accuracy with the supplier without waiting for the 12-hour cron.
+     * When there are no visitors, the standard 12-hour WP-Cron handles it.
+     */
+    public static function maybe_visitor_sync() {
+        if ( is_admin() || wp_doing_ajax() || wp_doing_cron() ) {
+            return;
+        }
+
+        $throttle_key = 'tem_visitor_sync_throttle';
+        if ( get_transient( $throttle_key ) ) {
+            return;
+        }
+
+        // Throttle for 10 minutes (600 seconds) during active visitor browsing:
+        set_transient( $throttle_key, time(), 10 * MINUTE_IN_SECONDS );
+
+        // If fastcgi_finish_request is available, run on shutdown so page rendering is never blocked:
+        if ( function_exists( 'fastcgi_finish_request' ) ) {
+            add_action(
+                'shutdown',
+                static function() {
+                    if ( function_exists( 'ignore_user_abort' ) ) {
+                        @ignore_user_abort( true );
+                    }
+                    if ( function_exists( 'fastcgi_finish_request' ) ) {
+                        fastcgi_finish_request();
+                    }
+                    if ( class_exists( 'TEM_Sync' ) ) {
+                        TEM_Sync::run_sync_both();
+                    }
+                },
+                100
+            );
+        } else {
+            // Schedule an immediate one-off background sync and trigger WP-Cron:
+            if ( ! wp_next_scheduled( Technocid_Events_Manager::VISITOR_CRON_HOOK ) ) {
+                wp_schedule_single_event( time(), Technocid_Events_Manager::VISITOR_CRON_HOOK );
+            }
+            if ( function_exists( 'spawn_cron' ) ) {
+                spawn_cron();
+            }
+        }
     }
 
     /**

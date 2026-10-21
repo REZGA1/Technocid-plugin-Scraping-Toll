@@ -102,7 +102,7 @@ class TEM_Frontend {
     position: relative;
     width: 100%;
     height: 175px;
-    background: #ffffff;
+    background: #004b56;
     overflow: hidden;
     display: flex;
     align-items: center;
@@ -129,7 +129,7 @@ class TEM_Frontend {
     justify-content: center;
     width: 100%;
     height: 100%;
-    background: #ffffff;
+    background: #004b56;
     text-decoration: none;
     border: 0;
     overflow: hidden;
@@ -304,6 +304,7 @@ class TEM_Frontend {
      * @return string Rendered HTML.
      */
     public static function shortcode( $atts ) {
+        TEM_Helpers::maybe_visitor_sync();
         TEM_Helpers::maybe_trash_expired_events();
 
         $saved_pos       = get_option( 'tem_date_position', 'default' );
@@ -391,29 +392,36 @@ class TEM_Frontend {
         );
 
         // Filter expired events:
-        // - Live/future events (end_ts > now OR 0): always displayed.
-        // - Expired API events: hidden from frontend.
-        // - Expired Manual events: stay visible UNLESS user explicitly unchecked the option (_tem_keep_expired_visible === 'no').
+        // - Manual events: Follow manual expiration time unless _tem_keep_expired_visible is set to 'yes'.
+        // - API events (Option 1): The supplier website is the single source of truth.
+        //   As long as the offer is present at the supplier, it remains visible.
+        //   During active visitor browsing, background sync runs every 10 minutes to verify against
+        //   the supplier. If the supplier deletes the offer, it is moved to Trash.
         $ids = array();
         foreach ( $raw_ids as $id ) {
             $source = (string) get_post_meta( $id, '_sync_source', true );
             if ( empty( $source ) ) {
                 $source = 'manual';
             }
-            $end_ts      = (int) get_post_meta( $id, '_event_end_timestamp', true );
-            $event_type  = (string) get_post_meta( $id, '_event_type', true );
-            $is_recorded = ( 'recorded-webinar' === $event_type );
-            // Recorded webinars remain available on-demand, they do not expire.
-            $is_expired  = ( ! $is_recorded && $end_ts > 0 && $end_ts <= $now );
 
-            if ( $is_expired ) {
-                if ( 'manual' === $source ) {
-                    $keep = (string) get_post_meta( $id, '_tem_keep_expired_visible', true );
-                    if ( 'yes' !== $keep ) {
-                        continue;
+            if ( 'manual' === $source ) {
+                $event_type  = (string) get_post_meta( $id, '_event_type', true );
+                $is_recorded = ( 'recorded-webinar' === $event_type );
+
+                // Recorded webinars never expire and stay accessible on-demand:
+                if ( ! $is_recorded ) {
+                    $end_ts = (int) get_post_meta( $id, '_event_end_timestamp', true );
+                    if ( $end_ts <= 0 ) {
+                        $end_ts = TEM_Helpers::get_event_expiry_timestamp( $id );
                     }
-                } else {
-                    continue;
+                    $is_expired = ( $end_ts > 0 && $end_ts <= $now );
+
+                    if ( $is_expired ) {
+                        $keep = (string) get_post_meta( $id, '_tem_keep_expired_visible', true );
+                        if ( 'yes' !== $keep ) {
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -567,17 +575,16 @@ class TEM_Frontend {
             $html .= $when_html;
         }
 
+        $fallback_image = Technocid_Events_Manager::DEFAULT_FALLBACK_IMAGE;
+        $img_src        = ! empty( $image ) ? $image : $fallback_image;
+
         $html .= '<div class="tem-card-header">';
         if ( '' !== $badge ) {
             $html .= '<span class="tem-badge-pill">' . esc_html( $badge ) . '</span>';
         }
-        if ( '' !== $image ) {
-            $html .= '<a class="tem-image-link" href="' . esc_url( $url ) . '" target="_blank" rel="noopener noreferrer" aria-label="' . esc_attr( $title ) . '">';
-            $html .= '<img src="' . esc_url( $image ) . '" alt="' . esc_attr( $title ) . '" loading="lazy" decoding="async" />';
-            $html .= '</a>';
-        } else {
-            $html .= '<div class="tem-image-link" style="background:linear-gradient(135deg,#003945 0%,#005d6e 100%);"></div>';
-        }
+        $html .= '<a class="tem-image-link" href="' . esc_url( $url ) . '" target="_blank" rel="noopener noreferrer" aria-label="' . esc_attr( $title ) . '">';
+        $html .= '<img src="' . esc_url( $img_src ) . '" alt="' . esc_attr( $title ) . '" loading="lazy" decoding="async" />';
+        $html .= '</a>';
         $html .= '</div>';
 
         $html .= '<div class="tem-card-body">';

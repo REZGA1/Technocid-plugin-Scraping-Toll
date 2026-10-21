@@ -4,7 +4,7 @@
  * Synchronization Engine for Technocid Events Manager.
  *
  * Handles API data retrieval from Malvern Panalytical, JSON normalization,
- * mutex concurrency locks, post creation/updates, and auto-drafting.
+ * mutex concurrency locks, post creation/updates, and auto-trashing removed events.
  *
  * @package Technocid_Events_Manager
  */
@@ -176,6 +176,7 @@ class TEM_Sync
             'updated'     => 0,
             'restored'    => 0,
             'drafted'     => 0,
+            'trashed'     => 0,
             'skipped'     => 0,
             'raw_snippet' => isset($extra['raw_snippet']) ? $extra['raw_snippet'] : '',
             'error_type'  => isset($extra['error_type']) ? $extra['error_type'] : 'aborted',
@@ -313,9 +314,16 @@ class TEM_Sync
             }
         }
 
-        // 5. Parse end time if present.
+        // 5. Parse end time and end date if present.
         $end = null;
-        if ($start && ! empty($item['endtime']) && is_string($item['endtime'])) {
+        if (! empty($item['enddateAsDateTime']) && is_string($item['enddateAsDateTime'])) {
+            $end = TEM_Helpers::parse_dt($item['enddateAsDateTime']);
+        } elseif (! empty($item['enddate']) && is_string($item['enddate'])) {
+            $end_time_str = (! empty($item['endtime']) && is_string($item['endtime'])) ? trim($item['endtime']) : '11:59 PM';
+            $end = TEM_Helpers::parse_dt(trim($item['enddate']) . ' ' . $end_time_str);
+        }
+
+        if (! $end && $start && ! empty($item['endtime']) && is_string($item['endtime'])) {
             $end_raw     = trim($item['endtime']);
             $end_formats = array('g:i A|', 'h:i A|', 'H:i:s|', 'H:i|');
             foreach ($end_formats as $efmt) {
@@ -350,6 +358,9 @@ class TEM_Sync
         if (! empty($item['image']) && is_string($item['image'])) {
             $image = TEM_Helpers::resolve_url($item['image']);
         }
+        if ('' === $image) {
+            $image = Technocid_Events_Manager::DEFAULT_FALLBACK_IMAGE;
+        }
 
         return array(
             'url'            => $url,
@@ -365,7 +376,7 @@ class TEM_Sync
             'industries'     => TEM_Helpers::clean_list(isset($item['industryTags']) ? $item['industryTags'] : array()),
             'measurements'   => TEM_Helpers::clean_list(isset($item['measurementTypeTags']) ? $item['measurementTypeTags'] : array()),
             'button'         => TEM_Helpers::default_button_text($type, $lang),
-            'end_ts'         => TEM_Helpers::calc_end_timestamp($type, $start),
+            'end_ts'         => TEM_Helpers::calc_end_timestamp($type, $start, $end),
             'language'       => $lang,
         );
     }
@@ -487,16 +498,35 @@ class TEM_Sync
         $skipped  = 0;
 
         foreach ($events as $url => $e) {
-            $expired = ($e['end_ts'] > 0 && $e['end_ts'] <= $now);
-
             // Case A: Event already exists in database.
             if (isset($map[$url])) {
                 $post_id = $map[$url];
 
-                // Skip manual events or trashed posts so admin edits are preserved.
-                if ('api' !== get_post_meta($post_id, '_sync_source', true) || 'trash' === get_post_status($post_id)) {
+                // Skip manual events so admin edits are preserved.
+                if ('api' !== get_post_meta($post_id, '_sync_source', true)) {
                     ++$skipped;
                     continue;
+                }
+
+                // If event was previously trashed (e.g. removed by supplier, but now re-appeared):
+                if ('trash' === get_post_status($post_id)) {
+                    wp_untrash_post($post_id);
+                    wp_update_post(
+                        array(
+                            'ID'          => $post_id,
+                            'post_status' => 'publish',
+                        )
+                    );
+                    delete_post_meta($post_id, '_tem_auto_trashed');
+                    ++$restored;
+                } elseif ('publish' !== get_post_status($post_id)) {
+                    wp_update_post(
+                        array(
+                            'ID'          => $post_id,
+                            'post_status' => 'publish',
+                        )
+                    );
+                    ++$restored;
                 }
 
                 // Update title if it changed.
@@ -515,28 +545,11 @@ class TEM_Sync
                     update_post_meta($post_id, '_is_hidden', 'no');
                 }
                 ++$updated;
-
-                // Auto-restore previously auto-drafted event if it became active again.
-                if (! $expired && 'draft' === get_post_status($post_id) && get_post_meta($post_id, '_tem_auto_drafted', true)) {
-                    wp_update_post(
-                        array(
-                            'ID'          => $post_id,
-                            'post_status' => 'publish',
-                        )
-                    );
-                    delete_post_meta($post_id, '_tem_auto_drafted');
-                    ++$restored;
-                }
                 continue;
             }
 
-            // Case B: New event that is already expired -> skip.
-            if ($expired) {
-                ++$skipped;
-                continue;
-            }
-
-            // Case C: Insert brand new active event.
+            // Case B: Brand new event returned by supplier.
+            // Since the supplier is actively featuring it on their website, insert as published.
             $post_id = wp_insert_post(
                 array(
                     'post_type'   => Technocid_Events_Manager::POST_TYPE,
@@ -557,11 +570,11 @@ class TEM_Sync
             ++$created;
         }
 
-        // Step 5: Automatically set API-synced events of THIS language that are no longer in the API or have expired to 'draft'.
+        // Step 5: Automatically move API-synced events that disappeared from the supplier API directly to Trash.
         $api_posts = get_posts(
             array(
                 'post_type'        => Technocid_Events_Manager::POST_TYPE,
-                'post_status'      => 'publish',
+                'post_status'      => array('publish', 'draft'),
                 'posts_per_page'   => -1,
                 'fields'           => 'ids',
                 'meta_query'       => array(
@@ -580,24 +593,21 @@ class TEM_Sync
             )
         );
 
+        $trashed_api = 0;
         foreach ($api_posts as $post_id) {
             $url = (string) get_post_meta($post_id, '_event_url', true);
-            $end = (int) get_post_meta($post_id, '_event_end_timestamp', true);
 
-            if (! isset($events[$url]) || ($end > 0 && $end <= $now)) {
-                wp_update_post(
-                    array(
-                        'ID'          => $post_id,
-                        'post_status' => 'draft',
-                    )
-                );
-                update_post_meta($post_id, '_tem_auto_drafted', 1);
-                ++$drafted;
+            // If the event is no longer present in the supplier API feed, move directly to Trash:
+            if (! isset($events[$url])) {
+                wp_trash_post($post_id);
+                update_post_meta($post_id, '_tem_auto_trashed', 1);
+                ++$trashed_api;
             }
         }
 
-        // Step 6: Automatically move expired events marked for auto-deletion to Trash.
-        $trashed = TEM_Helpers::trash_expired_events();
+        // Step 6: Automatically move expired Manual events marked for auto-deletion to Trash.
+        $trashed_manual = TEM_Helpers::trash_expired_events();
+        $total_trashed  = $trashed_api + $trashed_manual;
 
         $lang_label = ('fr' === $lang) ? __('French (FR)', 'technocid-events-manager') : __('English (EN)', 'technocid-events-manager');
 
@@ -605,22 +615,21 @@ class TEM_Sync
             'status'   => 'success',
             'language' => $lang,
             'message'  => sprintf(
-                /* translators: 1: lang, 2: created, 3: updated, 4: restored, 5: drafted, 6: trashed, 7: skipped */
-                __('Sync completed for %1$s. Created: %2$d, updated: %3$d, restored: %4$d, set to draft: %5$d, auto-deleted to trash: %6$d, skipped: %7$d.', 'technocid-events-manager'),
+                /* translators: 1: lang, 2: created, 3: updated, 4: restored, 5: trashed, 6: skipped */
+                __('Sync completed for %1$s. Created: %2$d, updated: %3$d, restored: %4$d, moved to trash: %5$d, skipped: %6$d.', 'technocid-events-manager'),
                 $lang_label,
                 $created,
                 $updated,
                 $restored,
-                $drafted,
-                $trashed,
+                $total_trashed,
                 $skipped
             ),
             'time'     => time(),
             'created'  => $created,
             'updated'  => $updated,
             'restored' => $restored,
-            'drafted'  => $drafted,
-            'trashed'  => $trashed,
+            'drafted'  => 0,
+            'trashed'  => $total_trashed,
             'skipped'  => $skipped,
         );
     }

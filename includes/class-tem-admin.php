@@ -455,6 +455,23 @@ class TEM_Admin {
             $start_local = $start->setTimezone( TEM_Helpers::tz() )->format( 'Y-m-d\TH:i' );
         }
 
+        $end_local = '';
+        $end_dt    = TEM_Helpers::parse_dt( (string) get_post_meta( $id, '_event_end_datetime', true ) );
+        if ( ! $end_dt ) {
+            $has_explicit_end = ( 'yes' === get_post_meta( $id, '_tem_has_explicit_end', true ) );
+            $end_saved_ts     = (int) get_post_meta( $id, '_event_end_timestamp', true );
+            if ( $has_explicit_end && $end_saved_ts > 0 ) {
+                try {
+                    $end_dt = ( new DateTimeImmutable( '@' . $end_saved_ts ) )->setTimezone( TEM_Helpers::tz() );
+                } catch ( Throwable $e ) {
+                    $end_dt = null;
+                }
+            }
+        }
+        if ( $end_dt ) {
+            $end_local = $end_dt->setTimezone( TEM_Helpers::tz() )->format( 'Y-m-d\TH:i' );
+        }
+
         $types = TEM_Helpers::event_types();
         if ( ! isset( $types[ $type ] ) ) {
             $types[ $type ] = $type;
@@ -490,7 +507,7 @@ class TEM_Admin {
                             </button>
                         </div>
                         <div id="tem_preview_box" style="<?php echo empty( $image ) ? 'display:none;' : ''; ?> margin-top:10px;">
-                            <img id="tem_preview_img" src="<?php echo esc_url( $image ); ?>" alt="Preview" style="max-width:260px; max-height:140px; border-radius:6px; border:1px solid #c3c4c7; display:block; object-fit:cover; background:#f0f0f1;" />
+                            <img id="tem_preview_img" src="<?php echo esc_url( $image ); ?>" alt="Preview" style="max-width:260px; max-height:140px; border-radius:6px; border:1px solid #c3c4c7; display:block; object-fit:cover; background:#004b56;" />
                         </div>
                         <p class="description"><?php esc_html_e( 'Enter an image URL directly, or click "Upload / Select Image" to upload or pick one from your WordPress Media Library.', 'technocid-events-manager' ); ?></p>
                     </td>
@@ -500,6 +517,18 @@ class TEM_Admin {
                     <td>
                         <input type="datetime-local" id="tem_start" name="tem_start" value="<?php echo esc_attr( $start_local ); ?>" required />
                         <p class="description"><?php esc_html_e( 'Entered in Africa/Algiers local time.', 'technocid-events-manager' ); ?></p>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="tem_end"><?php esc_html_e( 'End date & time (Optional)', 'technocid-events-manager' ); ?></label></th>
+                    <td>
+                        <div style="display:flex; gap:8px; align-items:center; max-width:640px; flex-wrap:wrap;">
+                            <input type="datetime-local" id="tem_end" name="tem_end" value="<?php echo esc_attr( $end_local ); ?>" style="flex:1; min-width:260px;" />
+                            <button type="button" class="button button-secondary" id="tem_clear_end_btn" style="<?php echo empty( $end_local ) ? 'display:none;' : ''; ?>">
+                                <?php esc_html_e( 'Clear', 'technocid-events-manager' ); ?>
+                            </button>
+                        </div>
+                        <p class="description"><?php esc_html_e( 'Optional. Leave empty to automatically calculate the end time based on the event type.', 'technocid-events-manager' ); ?></p>
                     </td>
                 </tr>
                 <tr>
@@ -693,6 +722,19 @@ class TEM_Admin {
                     $('#tem_expiry_custom_wrap').slideUp(150);
                 }
             });
+
+            $('#tem_end').on('input change', function() {
+                if ($(this).val()) {
+                    $('#tem_clear_end_btn').show();
+                } else {
+                    $('#tem_clear_end_btn').hide();
+                }
+            });
+
+            $('#tem_clear_end_btn').on('click', function(e) {
+                e.preventDefault();
+                $('#tem_end').val('').trigger('change');
+            });
         });
         </script>
         <?php
@@ -794,7 +836,25 @@ class TEM_Admin {
             }
         }
 
-        $display = TEM_Helpers::build_display( $start );
+        // Parse optional end date from local time input.
+        $end_raw = isset( $_POST['tem_end'] ) ? sanitize_text_field( wp_unslash( $_POST['tem_end'] ) ) : '';
+        $end     = null;
+        if ( '' !== $end_raw ) {
+            $tz  = TEM_Helpers::tz();
+            $end = DateTimeImmutable::createFromFormat( 'Y-m-d\TH:i|', $end_raw, $tz );
+            if ( ! $end ) {
+                $end = DateTimeImmutable::createFromFormat( 'Y-m-d\TH:i:s|', $end_raw, $tz );
+            }
+            if ( ! $end ) {
+                try {
+                    $end = new DateTimeImmutable( $end_raw, $tz );
+                } catch ( Throwable $e ) {
+                    $end = null;
+                }
+            }
+        }
+
+        $display = TEM_Helpers::build_display( $start, $end );
         if ( '' === $range ) {
             $range = $display['range'];
         }
@@ -806,10 +866,14 @@ class TEM_Admin {
             }
         }
 
+        $end_ts = $end ? $end->getTimestamp() : TEM_Helpers::calc_end_timestamp( $type, $start );
+
         // Save all meta values.
         TEM_Helpers::set_meta( $post_id, '_event_url', $url );
         TEM_Helpers::set_meta( $post_id, '_event_image', $image );
         TEM_Helpers::set_meta( $post_id, '_event_start_datetime', $start ? $start->setTimezone( new DateTimeZone( 'UTC' ) )->format( 'c' ) : '' );
+        TEM_Helpers::set_meta( $post_id, '_event_end_datetime', $end ? $end->setTimezone( new DateTimeZone( 'UTC' ) )->format( 'c' ) : '' );
+        TEM_Helpers::set_meta( $post_id, '_tem_has_explicit_end', $end ? 'yes' : 'no' );
         TEM_Helpers::set_meta( $post_id, '_event_formatted_date', $display['date'] );
         TEM_Helpers::set_meta( $post_id, '_event_time_range', $range );
         TEM_Helpers::set_meta( $post_id, '_event_type', $type );
@@ -820,7 +884,7 @@ class TEM_Admin {
         TEM_Helpers::set_meta( $post_id, '_event_industries', $inds );
         TEM_Helpers::set_meta( $post_id, '_event_measurements', $meas );
         TEM_Helpers::set_meta( $post_id, '_event_button_text', TEM_Helpers::default_button_text( $type, $event_lang ) );
-        TEM_Helpers::set_meta( $post_id, '_event_end_timestamp', TEM_Helpers::calc_end_timestamp( $type, $start ) );
+        TEM_Helpers::set_meta( $post_id, '_event_end_timestamp', $end_ts );
         TEM_Helpers::set_meta( $post_id, '_event_language', $event_lang );
         update_post_meta( $post_id, '_sync_source', $source );
         update_post_meta( $post_id, '_is_hidden', $hidden );
