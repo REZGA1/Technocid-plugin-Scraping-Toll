@@ -240,6 +240,8 @@ class TEM_Sync
         TEM_Helpers::set_meta($post_id, '_event_measurements', $e['measurements']);
         TEM_Helpers::set_meta($post_id, '_event_button_text', $e['button']);
         TEM_Helpers::set_meta($post_id, '_event_end_timestamp', (int) $e['end_ts']);
+        TEM_Helpers::set_meta($post_id, '_event_end_datetime', isset($e['end_iso']) ? $e['end_iso'] : '');
+        TEM_Helpers::set_meta($post_id, '_tem_has_explicit_end', isset($e['has_explicit_end']) ? $e['has_explicit_end'] : 'no');
         TEM_Helpers::set_meta($post_id, '_event_language', ! empty($e['language']) ? $e['language'] : 'en');
     }
 
@@ -375,9 +377,11 @@ class TEM_Sync
             'technologies'   => TEM_Helpers::clean_list(isset($item['technologyTags']) ? $item['technologyTags'] : array()),
             'industries'     => TEM_Helpers::clean_list(isset($item['industryTags']) ? $item['industryTags'] : array()),
             'measurements'   => TEM_Helpers::clean_list(isset($item['measurementTypeTags']) ? $item['measurementTypeTags'] : array()),
-            'button'         => TEM_Helpers::default_button_text($type, $lang),
-            'end_ts'         => TEM_Helpers::calc_end_timestamp($type, $start, $end),
-            'language'       => $lang,
+            'button'           => TEM_Helpers::default_button_text($type, $lang),
+            'end_ts'           => TEM_Helpers::calc_end_timestamp($type, $start, $end),
+            'end_iso'          => $end ? $end->setTimezone(new DateTimeZone('UTC'))->format('c') : '',
+            'has_explicit_end' => $end ? 'yes' : 'no',
+            'language'         => $lang,
         );
     }
 
