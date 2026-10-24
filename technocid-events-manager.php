@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Technocid Events Manager
  * Description:       Syncs Malvern Panalytical event banners (Overview card style), with manual admin controls, fail-safe sync engine, and the [technocid_events] shortcode. Developed by Rezig Abderrahmane.
- * Version:           1.8.0
+ * Version:           1.9.0
  * Requires at least: 5.6
  * Requires PHP:      7.4
  * Author:            REZGA
@@ -31,7 +31,7 @@ if ( ! defined( 'TEM_PLUGIN_URL' ) ) {
     define( 'TEM_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 }
 if ( ! defined( 'TEM_VERSION' ) ) {
-    define( 'TEM_VERSION', '1.8.0' );
+    define( 'TEM_VERSION', '1.9.0' );
 }
 
 /**
@@ -110,7 +110,7 @@ final class Technocid_Events_Manager {
     /**
      * User-Agent header sent during API requests identifying this plugin honestly.
      */
-    const USER_AGENT       = 'TechnocidEventsManager/1.8.0';
+    const USER_AGENT       = 'TechnocidEventsManager/1.9.0';
 
     /**
      * Load modular component classes.

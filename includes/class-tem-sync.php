@@ -20,6 +20,151 @@ class TEM_Sync
 {
 
     /**
+     * Atomically acquire a synchronization mutex lock.
+     *
+     * Uses database-level atomic primitives (wp_options unique key constraint and
+     * atomic Compare-And-Swap UPDATE) to guarantee mutual exclusion across concurrent
+     * requests, WP-Cron jobs, and admin actions.
+     *
+     * @param int $ttl Lock time-to-live in seconds (default 300s).
+     * @return string|false Unique lock owner token on success, false if lock is held by another process or on DB error.
+     */
+    public static function acquire_lock( $ttl = 300 ) {
+        global $wpdb;
+
+        if ( ! $wpdb || ! isset( $wpdb->options ) ) {
+            return false;
+        }
+
+        $lock_key = Technocid_Events_Manager::LOCK_KEY;
+        $now      = time();
+        $expires  = $now + max( 60, (int) $ttl );
+
+        // Generate unique random ownership token for this process.
+        if ( function_exists( 'wp_generate_uuid4' ) ) {
+            $token = wp_generate_uuid4();
+        } else {
+            $token = bin2hex( random_bytes( 16 ) );
+        }
+
+        $payload = $token . '|' . $expires;
+
+        // 1. Attempt atomic INSERT. If no lock exists, this succeeds atomically.
+        $suppress = $wpdb->suppress_errors( true );
+        $inserted = $wpdb->query(
+            $wpdb->prepare(
+                "INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                $lock_key,
+                $payload
+            )
+        );
+        $wpdb->suppress_errors( $suppress );
+
+        if ( false !== $inserted && 1 === $inserted ) {
+            if ( function_exists( 'wp_cache_delete' ) ) {
+                wp_cache_delete( $lock_key, 'options' );
+            }
+            return $token;
+        }
+
+        // 2. Lock row already exists. Fetch current value directly from database.
+        $current = $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1",
+                $lock_key
+            )
+        );
+
+        if ( null === $current ) {
+            // Row was deleted between INSERT and SELECT. Retry atomic INSERT once.
+            $suppress = $wpdb->suppress_errors( true );
+            $retry    = $wpdb->query(
+                $wpdb->prepare(
+                    "INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                    $lock_key,
+                    $payload
+                )
+            );
+            $wpdb->suppress_errors( $suppress );
+
+            if ( false !== $retry && 1 === $retry ) {
+                if ( function_exists( 'wp_cache_delete' ) ) {
+                    wp_cache_delete( $lock_key, 'options' );
+                }
+                return $token;
+            }
+            return false;
+        }
+
+        // Parse existing lock payload: format is "<token>|<expiration_timestamp>".
+        $parts       = explode( '|', (string) $current, 2 );
+        $cur_expires = isset( $parts[1] ) ? (int) $parts[1] : 0;
+
+        // If lock is still valid and unexpired, another active job owns it.
+        if ( $cur_expires > $now ) {
+            return false;
+        }
+
+        // 3. Stale lock recovery via atomic Compare-And-Swap (CAS).
+        // The WHERE clause matches the exact current value. If another process won the race to reclaim,
+        // rows_affected will be 0 and we safely fail closed.
+        $updated = $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+                $payload,
+                $lock_key,
+                $current
+            )
+        );
+
+        if ( false !== $updated && 1 === $updated ) {
+            if ( function_exists( 'wp_cache_delete' ) ) {
+                wp_cache_delete( $lock_key, 'options' );
+            }
+            return $token;
+        }
+
+        return false;
+    }
+
+    /**
+     * Release a synchronization lock.
+     *
+     * Ensures only the lock owner possessing the original token can release it.
+     * If the lock was reclaimed by another process after expiration, this is a no-op.
+     *
+     * @param string $token Lock ownership token returned by acquire_lock().
+     * @return bool True if lock was released, false otherwise.
+     */
+    public static function release_lock( $token ) {
+        global $wpdb;
+
+        if ( ! $wpdb || ! isset( $wpdb->options ) || ! is_string( $token ) || '' === $token ) {
+            return false;
+        }
+
+        $lock_key = Technocid_Events_Manager::LOCK_KEY;
+
+        // Delete only if option_name matches and option_value starts with this owner token:
+        $deleted = $wpdb->query(
+            $wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value LIKE %s",
+                $lock_key,
+                $wpdb->esc_like( $token ) . '|%'
+            )
+        );
+
+        if ( function_exists( 'wp_cache_delete' ) ) {
+            wp_cache_delete( $lock_key, 'options' );
+        }
+
+        // Clean up transient fallback if present.
+        delete_transient( $lock_key );
+
+        return ( false !== $deleted && $deleted > 0 );
+    }
+
+    /**
      * Main entry point for event sync. Handles mutex locking to prevent race conditions.
      *
      * @param string $lang Target language ('en' or 'fr'). Empty string defaults to current language.
@@ -31,8 +176,9 @@ class TEM_Sync
             $lang = TEM_Helpers::get_current_language();
         }
 
-        // Prevent concurrent execution if another sync is currently running.
-        if (get_transient(Technocid_Events_Manager::LOCK_KEY)) {
+        // Atomically acquire database lock for 5 minutes (300s).
+        $lock_token = self::acquire_lock( 5 * MINUTE_IN_SECONDS );
+        if ( ! $lock_token ) {
             return array(
                 'status'   => 'locked',
                 'language' => $lang,
@@ -46,14 +192,12 @@ class TEM_Sync
             @set_time_limit( 180 );
         }
 
-        // Set lock transient for 5 minutes.
-        set_transient(Technocid_Events_Manager::LOCK_KEY, 1, 5 * MINUTE_IN_SECONDS);
-
         try {
             $result = self::do_sync($lang);
         } finally {
-            // Always release lock upon completion or exception.
-            delete_transient(Technocid_Events_Manager::LOCK_KEY);
+            // Always release lock reliably upon completion or exception.
+            // Only the owner possessing $lock_token can release it.
+            self::release_lock( $lock_token );
         }
 
         // Save last sync summary to options.
@@ -102,8 +246,9 @@ class TEM_Sync
      */
     public static function run_sync_both()
     {
-        // Prevent concurrent execution if another sync is currently running.
-        if (get_transient(Technocid_Events_Manager::LOCK_KEY)) {
+        // Atomically acquire database lock for 8 minutes (480s) to cover both passes safely.
+        $lock_token = self::acquire_lock( 8 * MINUTE_IN_SECONDS );
+        if ( ! $lock_token ) {
             return array(
                 'status'   => 'locked',
                 'language' => 'both',
@@ -111,9 +256,6 @@ class TEM_Sync
                 'time'     => time(),
             );
         }
-
-        // Set lock for 8 minutes to cover both sync passes safely.
-        set_transient(Technocid_Events_Manager::LOCK_KEY, 1, 8 * MINUTE_IN_SECONDS);
 
         if (function_exists('set_time_limit')) {
             @set_time_limit(300);
@@ -129,7 +271,7 @@ class TEM_Sync
             // Pass 2: Sync English
             $res_en = self::do_sync('en');
         } finally {
-            delete_transient(Technocid_Events_Manager::LOCK_KEY);
+            self::release_lock( $lock_token );
         }
 
         $success = ('success' === $res_fr['status'] && 'success' === $res_en['status']);
@@ -152,6 +294,19 @@ class TEM_Sync
             update_option('tem_sync_fail_count', 0, false);
             update_option('tem_last_successful_sync_time', time(), false);
             delete_option('tem_last_sync_error_details');
+        } else {
+            $fail_count = (int) get_option('tem_sync_fail_count', 0) + 1;
+            update_option('tem_sync_fail_count', $fail_count, false);
+
+            $error_details = array(
+                'time'                 => time(),
+                'language'             => 'both',
+                'message'              => $result['message'],
+                'consecutive_failures' => $fail_count,
+                'raw_snippet'          => '',
+                'error_type'           => ('partial' === $result['status']) ? 'partial_failure' : 'dual_sync_aborted',
+            );
+            update_option('tem_last_sync_error_details', $error_details, false);
         }
 
         return $result;
@@ -203,8 +358,25 @@ class TEM_Sync
         );
 
         if (! empty($lang)) {
-            $args['meta_key']   = '_event_language';
-            $args['meta_value'] = $lang;
+            // Include posts matching $lang as well as legacy posts with unset or empty language
+            // so they are updated and assigned the language rather than creating duplicate records.
+            $args['meta_query'] = array(
+                'relation' => 'OR',
+                array(
+                    'key'     => '_event_language',
+                    'value'   => $lang,
+                    'compare' => '=',
+                ),
+                array(
+                    'key'     => '_event_language',
+                    'compare' => 'NOT EXISTS',
+                ),
+                array(
+                    'key'     => '_event_language',
+                    'value'   => '',
+                    'compare' => '=',
+                ),
+            );
         }
 
         $ids = get_posts($args);
@@ -259,17 +431,18 @@ class TEM_Sync
         }
 
         // 1. Resolve and validate target URL.
-        $url = TEM_Helpers::resolve_url(isset($item['url']) ? $item['url'] : '');
+        $raw_url = (isset($item['url']) && is_scalar($item['url'])) ? (string) $item['url'] : '';
+        $url     = TEM_Helpers::resolve_url($raw_url);
         if ('' === $url) {
             return null;
         }
 
         // 2. Resolve title (prefer pagetitle, fallback to title).
         $title_raw = '';
-        if (! empty($item['pagetitle']) && is_string($item['pagetitle'])) {
-            $title_raw = $item['pagetitle'];
-        } elseif (! empty($item['title']) && is_string($item['title'])) {
-            $title_raw = $item['title'];
+        if (! empty($item['pagetitle']) && is_scalar($item['pagetitle'])) {
+            $title_raw = (string) $item['pagetitle'];
+        } elseif (! empty($item['title']) && is_scalar($item['title'])) {
+            $title_raw = (string) $item['title'];
         }
         $title = sanitize_text_field($title_raw);
         if ('' === $title) {
@@ -462,6 +635,18 @@ class TEM_Sync
             );
         }
 
+        // Check for error responses formatted in JSON (e.g. {"error": "..."}).
+        if ( isset( $data['error'] ) || isset( $data['errors'] ) || ( isset( $data['message'] ) && ! isset( $data[0] ) ) ) {
+            return self::aborted(
+                __( 'Sync aborted, API returned an error response payload. Existing events were not changed.', 'technocid-events-manager' ),
+                $lang,
+                array(
+                    'error_type'  => 'api_error',
+                    'raw_snippet' => substr( $body, 0, 400 ),
+                )
+            );
+        }
+
         // Support wrapped array payloads (e.g. {"events": [...]}, {"data": [...]}, {"items": [...]}).
         if (! isset($data[0])) {
             foreach (array('events', 'items', 'data', 'results', 'value') as $wrap_key) {
@@ -473,11 +658,17 @@ class TEM_Sync
         }
 
         // Step 3: Normalize each event item from the API response for the selected language.
-        $events = array();
+        $events       = array();
+        $unparsed_cnt = 0;
         foreach ($data as $item) {
             $event = self::normalize_item($item, $lang);
             if ($event) {
-                $events[$event['url']] = $event;
+                // Deduplicate URLs in feed deterministically by keeping the first valid event:
+                if (! isset($events[$event['url']])) {
+                    $events[$event['url']] = $event;
+                }
+            } else {
+                ++$unparsed_cnt;
             }
         }
 
@@ -502,110 +693,137 @@ class TEM_Sync
         $skipped  = 0;
 
         foreach ($events as $url => $e) {
-            // Case A: Event already exists in database.
-            if (isset($map[$url])) {
-                $post_id = $map[$url];
+            try {
+                // Case A: Event already exists in database.
+                if (isset($map[$url])) {
+                    $post_id = $map[$url];
 
-                // Skip manual events so admin edits are preserved.
-                if ('api' !== get_post_meta($post_id, '_sync_source', true)) {
+                    // Skip manual events so admin edits are preserved.
+                    if ('api' !== get_post_meta($post_id, '_sync_source', true)) {
+                        ++$skipped;
+                        continue;
+                    }
+
+                    // If event was previously trashed:
+                    if ('trash' === get_post_status($post_id)) {
+                        $auto_trashed = (bool) get_post_meta($post_id, '_tem_auto_trashed', true);
+                        $is_auto_del  = ('yes' === get_post_meta($post_id, '_tem_auto_delete', true));
+                        $is_expired   = false;
+                        if ($is_auto_del) {
+                            $exp_ts     = TEM_Helpers::get_event_expiry_timestamp($post_id);
+                            $is_expired = ($exp_ts > 0 && $exp_ts <= $now);
+                        }
+
+                        // Restore ONLY if previously auto-trashed by the sync engine and not an expired auto-delete event.
+                        // Manually trashed events are preserved in Trash according to administrator intent.
+                        if ($auto_trashed && ! $is_expired) {
+                            wp_untrash_post($post_id);
+                            wp_update_post(
+                                array(
+                                    'ID'          => $post_id,
+                                    'post_status' => 'publish',
+                                )
+                            );
+                            delete_post_meta($post_id, '_tem_auto_trashed');
+                            ++$restored;
+                        } else {
+                            // Preserved in Trash.
+                            ++$skipped;
+                            continue;
+                        }
+                    } elseif ('publish' !== get_post_status($post_id)) {
+                        wp_update_post(
+                            array(
+                                'ID'          => $post_id,
+                                'post_status' => 'publish',
+                            )
+                        );
+                        ++$restored;
+                    }
+
+                    // Update title if it changed.
+                    if (get_post_field('post_title', $post_id) !== $e['title']) {
+                        wp_update_post(
+                            array(
+                                'ID'         => $post_id,
+                                'post_title' => wp_slash($e['title']),
+                            )
+                        );
+                    }
+
+                    // Update metadata.
+                    self::apply_event_meta($post_id, $e);
+                    if ('' === (string) get_post_meta($post_id, '_is_hidden', true)) {
+                        update_post_meta($post_id, '_is_hidden', 'no');
+                    }
+                    ++$updated;
+                    continue;
+                }
+
+                // Case B: Brand new event returned by supplier.
+                // Since the supplier is actively featuring it on their website, insert as published.
+                $post_id = wp_insert_post(
+                    array(
+                        'post_type'   => Technocid_Events_Manager::POST_TYPE,
+                        'post_status' => 'publish',
+                        'post_title'  => wp_slash($e['title']),
+                    ),
+                    true
+                );
+
+                if (is_wp_error($post_id) || ! $post_id) {
                     ++$skipped;
                     continue;
                 }
 
-                // If event was previously trashed (e.g. removed by supplier, but now re-appeared):
-                if ('trash' === get_post_status($post_id)) {
-                    wp_untrash_post($post_id);
-                    wp_update_post(
-                        array(
-                            'ID'          => $post_id,
-                            'post_status' => 'publish',
-                        )
-                    );
-                    delete_post_meta($post_id, '_tem_auto_trashed');
-                    ++$restored;
-                } elseif ('publish' !== get_post_status($post_id)) {
-                    wp_update_post(
-                        array(
-                            'ID'          => $post_id,
-                            'post_status' => 'publish',
-                        )
-                    );
-                    ++$restored;
-                }
-
-                // Update title if it changed.
-                if (get_post_field('post_title', $post_id) !== $e['title']) {
-                    wp_update_post(
-                        array(
-                            'ID'         => $post_id,
-                            'post_title' => wp_slash($e['title']),
-                        )
-                    );
-                }
-
-                // Update metadata.
                 self::apply_event_meta($post_id, $e);
-                if ('' === (string) get_post_meta($post_id, '_is_hidden', true)) {
-                    update_post_meta($post_id, '_is_hidden', 'no');
-                }
-                ++$updated;
-                continue;
-            }
-
-            // Case B: Brand new event returned by supplier.
-            // Since the supplier is actively featuring it on their website, insert as published.
-            $post_id = wp_insert_post(
-                array(
-                    'post_type'   => Technocid_Events_Manager::POST_TYPE,
-                    'post_status' => 'publish',
-                    'post_title'  => wp_slash($e['title']),
-                ),
-                true
-            );
-
-            if (is_wp_error($post_id) || ! $post_id) {
+                update_post_meta($post_id, '_sync_source', 'api');
+                update_post_meta($post_id, '_is_hidden', 'no');
+                $map[$url] = $post_id;
+                ++$created;
+            } catch (\Throwable $item_ex) {
+                // Protect overall sync against unexpected failure on a single item.
                 ++$skipped;
                 continue;
             }
-
-            self::apply_event_meta($post_id, $e);
-            update_post_meta($post_id, '_sync_source', 'api');
-            update_post_meta($post_id, '_is_hidden', 'no');
-            ++$created;
         }
 
         // Step 5: Automatically move API-synced events that disappeared from the supplier API directly to Trash.
-        $api_posts = get_posts(
-            array(
-                'post_type'        => Technocid_Events_Manager::POST_TYPE,
-                'post_status'      => array('publish', 'draft'),
-                'posts_per_page'   => -1,
-                'fields'           => 'ids',
-                'meta_query'       => array(
-                    'relation' => 'AND',
-                    array(
-                        'key'   => '_sync_source',
-                        'value' => 'api',
-                    ),
-                    array(
-                        'key'   => '_event_language',
-                        'value' => $lang,
-                    ),
-                ),
-                'no_found_rows'    => true,
-                'suppress_filters' => true,
-            )
-        );
-
+        // Safety guard: Pruning requires a demonstrably complete, authoritative feed with 0 unparsed items.
+        // If the payload had unparseable items, pruning is safely skipped to prevent trashing valid events.
         $trashed_api = 0;
-        foreach ($api_posts as $post_id) {
-            $url = (string) get_post_meta($post_id, '_event_url', true);
+        if ( 0 === $unparsed_cnt ) {
+            $api_posts = get_posts(
+                array(
+                    'post_type'        => Technocid_Events_Manager::POST_TYPE,
+                    'post_status'      => array('publish', 'draft'),
+                    'posts_per_page'   => -1,
+                    'fields'           => 'ids',
+                    'meta_query'       => array(
+                        'relation' => 'AND',
+                        array(
+                            'key'   => '_sync_source',
+                            'value' => 'api',
+                        ),
+                        array(
+                            'key'   => '_event_language',
+                            'value' => $lang,
+                        ),
+                    ),
+                    'no_found_rows'    => true,
+                    'suppress_filters' => true,
+                )
+            );
 
-            // If the event is no longer present in the supplier API feed, move directly to Trash:
-            if (! isset($events[$url])) {
-                wp_trash_post($post_id);
-                update_post_meta($post_id, '_tem_auto_trashed', 1);
-                ++$trashed_api;
+            foreach ($api_posts as $post_id) {
+                $url = (string) get_post_meta($post_id, '_event_url', true);
+
+                // If the event is no longer present in the supplier API feed, move directly to Trash:
+                if (! isset($events[$url])) {
+                    wp_trash_post($post_id);
+                    update_post_meta($post_id, '_tem_auto_trashed', 1);
+                    ++$trashed_api;
+                }
             }
         }
 
@@ -615,19 +833,28 @@ class TEM_Sync
 
         $lang_label = ('fr' === $lang) ? __('French (FR)', 'technocid-events-manager') : __('English (EN)', 'technocid-events-manager');
 
+        $message = sprintf(
+            /* translators: 1: lang, 2: created, 3: updated, 4: restored, 5: trashed, 6: skipped */
+            __('Sync completed for %1$s. Created: %2$d, updated: %3$d, restored: %4$d, moved to trash: %5$d, skipped: %6$d.', 'technocid-events-manager'),
+            $lang_label,
+            $created,
+            $updated,
+            $restored,
+            $total_trashed,
+            $skipped
+        );
+        if ( $unparsed_cnt > 0 ) {
+            $message .= ' ' . sprintf(
+                /* translators: %d: number of unparsed items */
+                __('(Notice: %d feed item(s) could not be parsed; missing-event trashing was skipped to protect existing events).', 'technocid-events-manager'),
+                $unparsed_cnt
+            );
+        }
+
         return array(
             'status'   => 'success',
             'language' => $lang,
-            'message'  => sprintf(
-                /* translators: 1: lang, 2: created, 3: updated, 4: restored, 5: trashed, 6: skipped */
-                __('Sync completed for %1$s. Created: %2$d, updated: %3$d, restored: %4$d, moved to trash: %5$d, skipped: %6$d.', 'technocid-events-manager'),
-                $lang_label,
-                $created,
-                $updated,
-                $restored,
-                $total_trashed,
-                $skipped
-            ),
+            'message'  => $message,
             'time'     => time(),
             'created'  => $created,
             'updated'  => $updated,

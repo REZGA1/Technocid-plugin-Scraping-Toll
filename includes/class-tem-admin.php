@@ -324,9 +324,9 @@ class TEM_Admin {
 
         // Language & display selector buttons:
         $base_url = admin_url( 'edit.php?post_type=' . Technocid_Events_Manager::POST_TYPE );
-        $url_all  = add_query_arg( array( 'tem_lang_filter' => 'all' ), $base_url );
-        $url_fr   = add_query_arg( array( 'tem_lang_filter' => 'fr' ), $base_url );
-        $url_en   = add_query_arg( array( 'tem_lang_filter' => 'en' ), $base_url );
+        $url_all  = wp_nonce_url( add_query_arg( array( 'tem_lang_filter' => 'all' ), $base_url ), 'tem_filter_lang' );
+        $url_fr   = wp_nonce_url( add_query_arg( array( 'tem_lang_filter' => 'fr' ), $base_url ), 'tem_filter_lang' );
+        $url_en   = wp_nonce_url( add_query_arg( array( 'tem_lang_filter' => 'en' ), $base_url ), 'tem_filter_lang' );
 
         echo '<div class="alignleft actions tem-sync-actions" style="display:inline-flex; gap:8px; align-items:center; margin-right:12px; flex-wrap:wrap;">';
 
@@ -369,11 +369,14 @@ class TEM_Admin {
         }
 
         // 1. If user clicked one of the display buttons, update the saved site display language:
-        if ( isset( $_GET['tem_lang_filter'] ) ) {
-            $clicked_lang = sanitize_key( $_GET['tem_lang_filter'] );
-            if ( in_array( $clicked_lang, array( 'en', 'fr', 'all', 'both' ), true ) ) {
-                $save_lang = ( 'all' === $clicked_lang ) ? 'both' : $clicked_lang;
-                update_option( Technocid_Events_Manager::OPTION_LANGUAGE, $save_lang );
+        // Requires manage_options capability and valid nonce verification to prevent CSRF.
+        if ( isset( $_GET['tem_lang_filter'] ) && current_user_can( 'manage_options' ) ) {
+            if ( isset( $_GET['_wpnonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), 'tem_filter_lang' ) ) {
+                $clicked_lang = sanitize_key( wp_unslash( $_GET['tem_lang_filter'] ) );
+                if ( in_array( $clicked_lang, array( 'en', 'fr', 'all', 'both' ), true ) ) {
+                    $save_lang = ( 'all' === $clicked_lang ) ? 'both' : $clicked_lang;
+                    update_option( Technocid_Events_Manager::OPTION_LANGUAGE, $save_lang );
+                }
             }
         }
 

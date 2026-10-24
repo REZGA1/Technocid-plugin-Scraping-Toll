@@ -314,13 +314,19 @@ class TEM_Helpers {
             return $custom_ts;
         }
 
+        // Recorded webinars never expire (return 0) unless an explicit custom expiry was set above.
+        $type = (string) get_post_meta( $post_id, '_event_type', true );
+        if ( 'recorded-webinar' === $type ) {
+            return 0;
+        }
+
         // 2. Check calculated end timestamp.
         $end_ts = (int) get_post_meta( $post_id, '_event_end_timestamp', true );
         if ( $end_ts > 0 ) {
             return $end_ts;
         }
 
-        // 3. Fallback to start datetime timestamp.
+        // 3. Fallback to start datetime timestamp for non-recorded events.
         $start = self::parse_dt( (string) get_post_meta( $post_id, '_event_start_datetime', true ) );
         if ( $start ) {
             return $start->getTimestamp();

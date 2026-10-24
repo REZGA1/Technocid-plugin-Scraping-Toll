@@ -33,6 +33,7 @@ function tem_uninstall_cleanup_site() {
     $options = array(
         'tem_sync_language',
         'tem_last_sync',
+        'tem_sync_lock',
         'tem_date_position',
         'tem_default_columns',
         'tem_container_width',
@@ -66,7 +67,8 @@ function tem_uninstall_cleanup_site() {
         }
     }
 
-    // 5. Direct database fallback sweep to ensure no orphaned entries or drafts remain.
+    // 5. Direct database sweep to ensure no residual plugin records remain.
+    // Scoped strictly to supplier_event and plugin-specific meta keys to avoid affecting unrelated data.
     $wpdb->query(
         $wpdb->prepare(
             "DELETE FROM {$wpdb->posts} WHERE post_type = %s",
@@ -75,9 +77,11 @@ function tem_uninstall_cleanup_site() {
     );
 
     $wpdb->query(
-        "DELETE pm FROM {$wpdb->postmeta} pm
-         LEFT JOIN {$wpdb->posts} p ON p.ID = pm.post_id
-         WHERE p.ID IS NULL"
+        $wpdb->prepare(
+            "DELETE FROM {$wpdb->postmeta} WHERE meta_key LIKE %s OR meta_key LIKE %s",
+            $wpdb->esc_like( '_event_' ) . '%',
+            $wpdb->esc_like( '_tem_' ) . '%'
+        )
     );
 
     // 6. Flush object cache if available.
@@ -99,6 +103,7 @@ if ( is_multisite() ) {
     // Clean up site-wide / network-level transients and options if any were set.
     delete_site_transient( 'tem_sync_lock' );
     delete_site_transient( 'tem_last_trash_check' );
+    delete_site_option( 'tem_sync_lock' );
     delete_site_option( 'tem_sync_language' );
     delete_site_option( 'tem_last_sync' );
 } else {
