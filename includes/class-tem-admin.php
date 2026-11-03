@@ -104,13 +104,6 @@ class TEM_Admin {
             }
         }
 
-        // Save container width setting if submitted.
-        if ( isset( $_POST['tem_container_width'] ) ) {
-            $cwidth = sanitize_key( wp_unslash( $_POST['tem_container_width'] ) );
-            if ( in_array( $cwidth, array( 'wide', 'standard' ), true ) ) {
-                update_option( 'tem_container_width', $cwidth );
-            }
-        }
 
         $redirect = admin_url( 'edit.php?post_type=' . Technocid_Events_Manager::POST_TYPE . '&page=tem-settings' );
         wp_safe_redirect( add_query_arg( array( 'tem_settings_saved' => '1' ), $redirect ) );
@@ -159,15 +152,13 @@ class TEM_Admin {
         }
 
         if ( ! empty( $_GET['tem_settings_saved'] ) ) {
-            $cols_val   = (int) get_option( 'tem_default_columns', 4 );
-            $cwidth_val = (string) get_option( 'tem_container_width', 'wide' );
+            $cols_val = (int) get_option( 'tem_default_columns', 4 );
             printf(
                 '<div class="notice notice-success is-dismissible"><p><strong>%1$s</strong> %2$s</p></div>',
                 esc_html__( 'Technocid Events:', 'technocid-events-manager' ),
                 sprintf(
-                    esc_html__( 'Settings saved successfully. Columns: %1$d, Container: %2$s.', 'technocid-events-manager' ),
-                    $cols_val,
-                    esc_html( $cwidth_val )
+                    esc_html__( 'Settings saved successfully. Default Columns: %1$d.', 'technocid-events-manager' ),
+                    $cols_val
                 )
             );
         }
@@ -269,23 +260,6 @@ class TEM_Admin {
                     </label>
                 </div>
 
-                <h2 style="margin-top:24px; padding-bottom:8px; border-bottom:1px solid #f0f0f1; font-size:16px;">
-                    <?php esc_html_e( 'Container Width', 'technocid-events-manager' ); ?>
-                </h2>
-                <p class="description" style="margin-bottom:12px;">
-                    <?php esc_html_e( 'Choose the container layout style (Wide Breakout allows the grid to expand up to 1400px):', 'technocid-events-manager' ); ?>
-                </p>
-                <?php $current_cwidth = get_option( 'tem_container_width', 'wide' ); ?>
-                <div style="margin-bottom:22px; display:flex; gap:20px; flex-wrap:wrap;">
-                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-                        <input type="radio" name="tem_container_width" value="wide" <?php checked( 'wide' === $current_cwidth ); ?> />
-                        <strong><?php esc_html_e( 'Wide Breakout (Expands up to 1400px - Recommended)', 'technocid-events-manager' ); ?></strong>
-                    </label>
-                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-                        <input type="radio" name="tem_container_width" value="standard" <?php checked( 'standard' === $current_cwidth ); ?> />
-                        <strong><?php esc_html_e( 'Standard Content (Constrained to theme content width)', 'technocid-events-manager' ); ?></strong>
-                    </label>
-                </div>
 
                 <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding-top:12px; border-top:1px solid #f0f0f1;">
                     <button type="submit" class="button button-primary button-large" style="background:#00a850; border-color:#00a850;">

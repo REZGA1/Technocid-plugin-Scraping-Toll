@@ -34,17 +34,13 @@ class TEM_Frontend {
         return '<style id="tem-styles">
 .tem-container {
     width: 100%;
+    max-width: 1360px;
     margin: 0 auto 36px !important;
     padding: 0 16px;
     box-sizing: border-box;
     display: block;
     clear: both;
     position: relative;
-}
-.tem-container.tem-container--standard {
-    max-width: 1040px;
-    margin-left: auto !important;
-    margin-right: auto !important;
 }
 .tem-container.tem-container--wide,
 .tem-container.alignwide {
@@ -53,7 +49,9 @@ class TEM_Frontend {
     margin-right: auto !important;
 }
 @media (min-width: 1024px) {
-    .tem-container.tem-container--wide {
+    .tem-container,
+    .tem-container.tem-container--wide,
+    .tem-container.alignwide {
         width: min(calc(100vw - 48px), 1360px);
         max-width: 1360px;
         margin-left: calc(50% - min(calc(100vw - 48px), 1360px) / 2) !important;
@@ -309,13 +307,12 @@ class TEM_Frontend {
 
         $saved_pos       = get_option( 'tem_date_position', 'default' );
         $saved_cols      = (int) get_option( 'tem_default_columns', 4 );
-        $saved_container = (string) get_option( 'tem_container_width', 'wide' );
 
         $atts = shortcode_atts(
             array(
                 'limit'         => 'all',
                 'columns'       => $saved_cols,
-                'container'     => $saved_container,
+                'container'     => 'wide',
                 'type'          => '',
                 'lang'          => '',
                 'date_position' => $saved_pos,
@@ -469,8 +466,7 @@ class TEM_Frontend {
             $items = array_slice( $items, 0, $limit );
         }
 
-        $is_wide         = ( 'wide' === $container );
-        $container_class = 'tem-container ' . ( $is_wide ? 'alignwide tem-container--wide' : 'tem-container--standard' );
+        $container_class = 'tem-container alignwide tem-container--wide';
         $col_max         = min( 4, max( 1, (int) $columns ) );
         $max_grid_width  = ( $col_max * 310 ) + ( ( $col_max - 1 ) * 24 );
         $grid_style      = ' style="max-width:' . (int) $max_grid_width . 'px;"';
